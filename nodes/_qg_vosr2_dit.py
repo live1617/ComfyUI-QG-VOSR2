@@ -16,6 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ._qg_vosr2_attn import scaled_dot_product_attention
 from ._qg_vosr2_layers import RMSNorm, SwiGLU, VisionRoPE, apply_rope
 
 AE_SCALE = 8  # Qwen 2D VAE 空间压缩倍数
@@ -115,7 +116,7 @@ class _SelfAttention(nn.Module):
         if cos is not None:
             q = apply_rope(q, cos, sin)
             k = apply_rope(k, cos, sin)
-        out = F.scaled_dot_product_attention(q, k, v)
+        out = scaled_dot_product_attention(q, k, v)
         out = out.transpose(1, 2).reshape(b, n, c)
         return self.proj(out)
 
@@ -143,7 +144,7 @@ class _CrossAttention(nn.Module):
         v = self.v_linear(cond).reshape(bc, m, h, d).permute(0, 2, 1, 3)
         q = self.q_norm(q)
         k = self.k_norm(k)
-        out = F.scaled_dot_product_attention(q, k, v)
+        out = scaled_dot_product_attention(q, k, v)
         out = out.permute(0, 2, 1, 3).reshape(b, n, c)
         return self.proj(out)
 

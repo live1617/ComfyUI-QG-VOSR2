@@ -16,7 +16,7 @@ import traceback
 
 from comfy_api.latest import ComfyExtension, io
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 _PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 _NODES_DIR = os.path.join(_PKG_DIR, "nodes")

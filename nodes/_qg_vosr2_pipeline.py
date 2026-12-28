@@ -14,6 +14,8 @@ import math
 import torch
 import torch.nn.functional as F
 
+from ._qg_vosr2_attn import ATTENTION_MODES, set_attention_mode
+
 AE_SCALE = 8        # Qwen 2D VAE 空间压缩倍数
 DIT_PATCH = 2       # DiT patch 边长（latent 空间）
 PAD_MULTIPLE = AE_SCALE * DIT_PATCH  # 16
@@ -179,9 +181,12 @@ def encode_latent(vae, x_pm1: torch.Tensor, tile_size: int = 0, tile_overlap: in
     orig_h, orig_w = x_pm1.shape[-2], x_pm1.shape[-1]
     pad, _, _ = pad_to_multiple(x_pm1, AE_SCALE)
     lh, lw = pad.shape[-2] // AE_SCALE, pad.shape[-1] // AE_SCALE
-    lt, lo = vae_tile_shape(tile_size, tile_overlap, lh, lw)
-    if lh <= lt and lw <= lt:
+    # 先用未夹取的完整瓦片边长判断能否整张放下：非方形图只要最长边 <= 瓦片就不必分块
+    # （vae_tile_shape 会把边长夹到 min(lh, lw)，直接拿它判断会把矩形小图误切多块）。
+    full_lt = max(tile_size // AE_SCALE, 1)
+    if lh <= full_lt and lw <= full_lt:
         return _encode_plain(vae, pad)
+    lt, lo = vae_tile_shape(tile_size, tile_overlap, lh, lw)
 
     ys = tile_positions(lh, lt, lo)
     xs = tile_positions(lw, lt, lo)
@@ -212,9 +217,10 @@ def decode_latent(vae, z_norm: torch.Tensor, mean, inv_std,
         return _decode_plain(vae, z_norm, mean, inv_std)
 
     b, _, lh, lw = z_norm.shape
-    lt, lo = vae_tile_shape(tile_size, tile_overlap, lh, lw)
-    if lh <= lt and lw <= lt:
+    full_lt = max(tile_size // AE_SCALE, 1)
+    if lh <= full_lt and lw <= full_lt:
         return _decode_plain(vae, z_norm, mean, inv_std)
+    lt, lo = vae_tile_shape(tile_size, tile_overlap, lh, lw)
 
     ys = tile_positions(lh, lt, lo)
     xs = tile_positions(lw, lt, lo)
@@ -235,7 +241,8 @@ def decode_latent(vae, z_norm: torch.Tensor, mean, inv_std,
 # 端到端编排
 # --------------------------------------------------------------------------
 def check_settings(upscale: int, color_alignment: str, tile_size: int, tile_overlap: int,
-                   vae_tile_size: int, vae_tile_overlap: int) -> None:
+                   vae_tile_size: int, vae_tile_overlap: int,
+                   tile_batch: int = 1, strength: float = 1.0, attention: str = "auto") -> None:
     if int(upscale) < 1 or int(upscale) > 16:
         raise ValueError("QG-VOSR2: upscale 必须在 1–16 之间，收到 %r" % (upscale,))
     if tile_size < 0 or tile_size > 4096:
@@ -254,6 +261,21 @@ def check_settings(upscale: int, color_alignment: str, tile_size: int, tile_over
     if color_alignment not in COLOR_MODES:
         raise ValueError("QG-VOSR2: color_alignment 必须是 %s，收到 %r"
                          % ("/".join(COLOR_MODES), color_alignment))
+    try:
+        tb = int(tile_batch)
+    except (TypeError, ValueError):
+        tb = None
+    if tb is None or tb != tile_batch or tb < 1 or tb > 8:
+        raise ValueError("QG-VOSR2: tile_batch 必须是 1–8 的整数，收到 %r" % (tile_batch,))
+    try:
+        st = float(strength)
+    except (TypeError, ValueError):
+        st = None
+    if st is None or not math.isfinite(st) or st < 0.0 or st > 1.0:
+        raise ValueError("QG-VOSR2: strength 必须在 0.0–1.0 之间，收到 %r" % (strength,))
+    if attention not in ATTENTION_MODES:
+        raise ValueError("QG-VOSR2: attention 只能是 %s，收到 %r"
+                         % ("/".join(ATTENTION_MODES), attention))
 
 
 def _progress_ticker(total: int):
@@ -284,9 +306,10 @@ def count_dit_tiles(h: int, w: int, tile_size: int, tile_overlap: int) -> int:
     ph = h + (-h) % PAD_MULTIPLE
     pw = w + (-w) % PAD_MULTIPLE
     lh, lw = ph // AE_SCALE, pw // AE_SCALE
-    lt, lo = dit_tile_shape(tile_size, tile_overlap, lh, lw)
-    if lh <= lt and lw <= lt:
+    full_lt = max((tile_size // AE_SCALE // DIT_PATCH) * DIT_PATCH, DIT_PATCH)
+    if lh <= full_lt and lw <= full_lt:
         return 1
+    lt, lo = dit_tile_shape(tile_size, tile_overlap, lh, lw)
     return len(tile_positions(lh, lt, lo)) * len(tile_positions(lw, lt, lo))
 
 
@@ -308,24 +331,30 @@ def _run_untiled(runtime, base: torch.Tensor, seed: int, vae_ts: int, vae_ov: in
 
 
 def _run_tiled_item(runtime, item: torch.Tensor, seed: int, tile_size: int, tile_overlap: int,
-                    vae_ts: int, vae_ov: int, tick) -> torch.Tensor:
-    """单张图的分块路径（先补到 16 倍数，可不必先补方形）。"""
+                    vae_ts: int, vae_ov: int, tick, tile_batch: int = 1) -> torch.Tensor:
+    """单张图的分块路径（先补到 16 倍数，可不必先补方形）。
+
+    tile_batch > 1 时把相邻的若干 DiT 瓦片拼成一个 batch 送入骨干；
+    所有瓦片 latent 尺寸相同（lt×lt），条件 token 数也相同，可直接堆叠。
+    """
     _, _, h, w = item.shape
     padded, _, _ = pad_to_multiple(item, PAD_MULTIPLE)
-    padded_pm1 = padded * 2.0 - 1.0
+    lh, lw = padded.shape[2] // AE_SCALE, padded.shape[3] // AE_SCALE
+    full_lt = max((tile_size // AE_SCALE // DIT_PATCH) * DIT_PATCH, DIT_PATCH)
 
-    lq, mean, inv_std = runtime.vae_encode(padded_pm1, vae_ts, vae_ov)
-    _, channels, lh, lw = lq.shape
-    lt, lo = dit_tile_shape(tile_size, tile_overlap, lh, lw)
-
-    if lh <= lt and lw <= lt:
-        # 整张 latent 放得进一片：补方形后一次跑完
-        lq_sq = pad_to_square(lq)
-        cond = runtime.vision_condition(padded)
-        noise = seeded_noise(lq_sq.shape[1:], seed, lq.device, lq.dtype).unsqueeze(0)
-        sr = runtime.denoise_step(lq_sq, noise, cond)[:, :, :lh, :lw]
+    if lh <= full_lt and lw <= full_lt:
+        # 整张图（补成方形后）放得进一个 DiT 瓦片：按 untiled 的方形流程执行
+        # （dit_tile_shape 会把边长夹到 min(lh, lw)，不能用它判定：矩形小图会被误切多块）。
+        sq = pad_to_square(padded)
+        lq, mean, inv_std = runtime.vae_encode(sq * 2.0 - 1.0, vae_ts, vae_ov)
+        cond = runtime.vision_condition(sq)
+        noise = seeded_noise(lq.shape[1:], seed, lq.device, lq.dtype).unsqueeze(0)
+        sr = runtime.denoise_step(lq, noise, cond)
         tick(1)
     else:
+        lt, lo = dit_tile_shape(tile_size, tile_overlap, lh, lw)
+        lq, mean, inv_std = runtime.vae_encode(padded * 2.0 - 1.0, vae_ts, vae_ov)
+        channels = lq.shape[1]
         ys = tile_positions(lh, lt, lo)
         xs = tile_positions(lw, lt, lo)
         cond_tiles = {}
@@ -341,15 +370,30 @@ def _run_tiled_item(runtime, item: torch.Tensor, seed: int, tile_size: int, tile
         acc = torch.zeros_like(lq)
         wacc = torch.zeros_like(lq)
         window = smooth_window(lt, lt, device=lq.device)
-        for hi in ys:
-            for wi in xs:
-                _interrupt()
+        cells = [(hi, wi) for hi in ys for wi in xs]
+        step = max(int(tile_batch), 1)
+        for start in range(0, len(cells), step):
+            _interrupt()
+            group = cells[start:start + step]
+            if len(group) == 1:
+                hi, wi = group[0]
                 he, we = hi + lt, wi + lt
                 pair = torch.cat([lq[:, :, hi:he, wi:we], z[:, :, hi:he, wi:we]], dim=1)
                 velocity = runtime.dit_velocity(pair, cond_tiles[(hi, wi)])
                 acc[:, :, hi:he, wi:we] += velocity.to(acc.dtype) * window
                 wacc[:, :, hi:he, wi:we] += window
-                tick(1)
+            else:
+                pairs = torch.cat(
+                    [torch.cat([lq[:, :, hi:hi + lt, wi:wi + lt], z[:, :, hi:hi + lt, wi:wi + lt]], dim=1)
+                     for hi, wi in group], dim=0)
+                n_cond = len(cond_tiles[group[0]])
+                cond = [torch.cat([cond_tiles[key][k] for key in group], dim=0)
+                        for k in range(n_cond)]
+                velocity = runtime.dit_velocity(pairs, cond)
+                for j, (hi, wi) in enumerate(group):
+                    acc[:, :, hi:hi + lt, wi:wi + lt] += velocity[j:j + 1].to(acc.dtype) * window
+                    wacc[:, :, hi:hi + lt, wi:wi + lt] += window
+            tick(len(group))
         sr = z - acc / wacc
 
     dec = runtime.vae_decode(sr, mean, inv_std, vae_ts, vae_ov)
@@ -358,24 +402,40 @@ def _run_tiled_item(runtime, item: torch.Tensor, seed: int, tile_size: int, tile
 
 def run_upscale(runtime, image: torch.Tensor, upscale: int = 4, seed: int = 42,
                 color_alignment: str = "wavelet", tile_size: int = 0, tile_overlap: int = 32,
-                vae_tile_size: int = 0, vae_tile_overlap: int = 32) -> torch.Tensor:
-    """VOSR2 一步超分入口：image (B, H, W, 3) [0,1] → (B, H*k, W*k, 3) [0,1]。"""
-    check_settings(upscale, color_alignment, tile_size, tile_overlap, vae_tile_size, vae_tile_overlap)
+                vae_tile_size: int = 0, vae_tile_overlap: int = 32,
+                tile_batch: int = 1, strength: float = 1.0,
+                attention: str = "auto") -> torch.Tensor:
+    """VOSR2 一步超分入口：image (B, H, W, 3) [0,1] → (B, H*k, W*k, 3) [0,1]。
+
+    strength: 1.0 为完整 VOSR2；0.0 为纯双三次基准（不跑模型）；之间为与双三次基准的
+    残差混合（对校色后的输出做 ``base + strength * (sr - base)``）。
+    attention: "auto" 在支持的显卡/精度上启用 SageAttention，"sdpa" 始终用 PyTorch SDPA。
+    """
+    check_settings(upscale, color_alignment, tile_size, tile_overlap, vae_tile_size, vae_tile_overlap,
+                   tile_batch=tile_batch, strength=strength, attention=attention)
     if image is None or not torch.is_tensor(image):
         raise ValueError("QG-VOSR2: 需要 IMAGE 输入")
     if image.ndim != 4:
         raise ValueError("QG-VOSR2: IMAGE 应为 4 维 (B, H, W, C)，收到 %r" % (tuple(image.shape),))
     if image.shape[-1] != 3:
         raise ValueError("QG-VOSR2: 只支持 3 通道 RGB，收到 %d 通道" % image.shape[-1])
-    b0, h0, w0, _ = image.shape
-    if b0 < 1 or h0 < 1 or w0 < 1:
+    b, h0, w0, _ = image.shape
+    if b < 1 or h0 < 1 or w0 < 1:
         raise ValueError("QG-VOSR2: IMAGE 尺寸非法: %r" % (tuple(image.shape),))
 
     device = runtime.load_device
-    src = image.detach().float().movedim(-1, 1).to(device)  # BCHW [0,1]
     target = (h0 * upscale, w0 * upscale)
-    base = F.interpolate(src, size=target, mode="bicubic").clamp(0.0, 1.0)
-    b, _, th, tw = base.shape
+    th, tw = target
+    strength = float(strength)
+
+    def _bicubic(src_item: torch.Tensor) -> torch.Tensor:
+        return F.interpolate(src_item, size=target, mode="bicubic").clamp(0.0, 1.0)
+
+    if strength <= 0.0:
+        # 纯双三次基准：不加载模型、不跑推理
+        base = _bicubic(image.detach().float().movedim(-1, 1).to(device))
+        return base.cpu().movedim(1, -1).contiguous()
+    set_attention_mode(attention)
 
     if tile_size == 0 and (th > 512 or tw > 512):
         logging.warning(
@@ -386,21 +446,35 @@ def run_upscale(runtime, image: torch.Tensor, upscale: int = 4, seed: int = 42,
             "QG-VOSR2: 输出 %dx%d 且 vae_tile_size=0（关闭 VAE 分块），整图一次性解码"
             "很容易显存不足；建议设 vae_tile_size=1024。", tw, th)
 
+    def _blend(base01: torch.Tensor, sr01: torch.Tensor) -> torch.Tensor:
+        if strength >= 1.0:
+            return sr01
+        return (base01 + strength * (sr01 - base01)).clamp(0.0, 1.0)
+
     if tile_size > 0:
         total_ticks = b * count_dit_tiles(th, tw, tile_size, tile_overlap)
         tick = _progress_ticker(total_ticks)
         items = []
+        # 逐 item 放大基准并推理：整批大图基准常驻显存会随批大小成倍增长
         for i in range(b):
             _interrupt()
-            item_pm1 = _run_tiled_item(runtime, base[i:i + 1], seed + i, tile_size, tile_overlap,
-                                       vae_tile_size, vae_tile_overlap, tick)
+            src_i = image[i:i + 1].detach().float().movedim(-1, 1).to(device)
+            base_i = _bicubic(src_i)
+            item_pm1 = _run_tiled_item(runtime, base_i, seed + i, tile_size, tile_overlap,
+                                       vae_tile_size, vae_tile_overlap, tick, tile_batch=tile_batch)
             item01 = ((item_pm1.clamp(-1.0, 1.0) + 1.0) / 2.0).cpu()
-            items.append(align_color(item01, base[i:i + 1].cpu(), color_alignment))
+            base_cpu = base_i.cpu()
+            items.append(_blend(base_cpu, align_color(item01, base_cpu, color_alignment)))
+            del src_i, base_i
         out01 = torch.cat(items, dim=0)
     else:
+        src = image.detach().float().movedim(-1, 1).to(device)
+        base = _bicubic(src)
         tick = _progress_ticker(max(1, b))
         pm1 = _run_untiled(runtime, base, seed, vae_tile_size, vae_tile_overlap, tick)
-        out01 = align_color(((pm1.clamp(-1.0, 1.0) + 1.0) / 2.0).cpu(), base.cpu(), color_alignment)
+        base_cpu = base.cpu()
+        out01 = _blend(base_cpu, align_color(((pm1.clamp(-1.0, 1.0) + 1.0) / 2.0).cpu(),
+                                             base_cpu, color_alignment))
 
     return out01.movedim(1, -1).contiguous()
 

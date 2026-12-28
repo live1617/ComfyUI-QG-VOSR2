@@ -21,7 +21,7 @@
   },
   "QG_VOSR2Upscale": {
     "display_name": "VOSR2 超分放大",
-    "description": "VOSR 2.0 一步超分：先把输入双三次放大到目标尺寸，再经 VAE 编码 / DINOv2 条件 / 一步流匹配 / VAE 解码，最后按 wavelet、adain 或 none 与双三次基准做校色。输出超过 512px 建议把分块设为 512；超过约 1024px 再把 VAE 分块设为 1024。",
+    "description": "VOSR 2.0 一步超分：先把输入双三次放大到目标尺寸，再经 VAE 编码 / DINOv2 条件 / 一步流匹配 / VAE 解码，最后按 wavelet、adain 或 none 与双三次基准做校色。strength 小于 1 时把结果与双三次基准做残差混合（0 = 纯双三次）。输出超过 512px 建议把分块设为 512；超过约 1024px 再把 VAE 分块设为 1024。",
     "inputs": {
       "model": {
         "name": "模型",
@@ -58,6 +58,18 @@
       "vae_tile_overlap": {
         "name": "VAE 重叠",
         "tooltip": "VAE 分块重叠（像素），须小于 VAE 分块。"
+      },
+      "tile_batch": {
+        "name": "DiT 瓦片批处理",
+        "tooltip": "DiT 瓦片批处理数（1–8）：1 = 逐片推理（与旧版逐位一致）；大于 1 时把相邻瓦片拼批送入 DiT 更快，但更耗显存，且与逐片有极小数值差异。"
+      },
+      "strength": {
+        "name": "强度",
+        "tooltip": "强度（0–1）：1 = 完整 VOSR2；0 = 纯双三次基准（不跑模型）；中间值按 base + strength × (sr − base) 与双三次基准混合。"
+      },
+      "attention": {
+        "name": "注意力后端",
+        "tooltip": "注意力后端：auto = 显卡支持（Ampere 及以上、fp16/bf16）且 SageAttention 可用时启用，否则回退 SDPA；sdpa = 始终 PyTorch SDPA（数值与参考实现更接近）。"
       }
     },
     "outputs": {

@@ -11,7 +11,7 @@
 > 一个独立的 ComfyUI 自定义节点包（QG 系列，与 ComfyUI-QG-tools / ComfyUI-QG-VideoTools 分开打包、分别发版）：
 > 用 **VOSR 2.0**（一步 1.4B 参数的生成式超分模型：LightningDiT + Qwen-Image 2D VAE + DINOv2-L 条件）把一张图或一批图精确放大。
 
-- **当前版本**：v0.1.0（V3 API，入口 `comfy_entrypoint`）
+- **当前版本**：v0.2.0（V3 API，入口 `comfy_entrypoint`）
 - **节点**：2 个（VOSR2 模型加载 / VOSR2 超分放大）
 - **分类**：`QG-VOSR2`
 - **依赖**：无额外 pip 包（只用 ComfyUI 自带的 torch / safetensors / folder_paths / comfy_api）
@@ -48,12 +48,32 @@
 | `tile_overlap` | `64` | 0–512，步长 8 | DiT 分块重叠（像素） |
 | `vae_tile_size` | `1024` | 0–8192，步长 64 | VAE 分块边长（像素）；`0` 关闭 |
 | `vae_tile_overlap` | `128` | 0–512，步长 8 | VAE 分块重叠（像素） |
+| `tile_batch` | `1` | 1–8 | DiT 瓦片批处理数：`1` 逐片推理（与旧版逐位一致）；`>1` 把相邻瓦片拼批送入 DiT，更快但更耗显存，结果与逐片有极小数值差异 |
+| `strength` | `1.0` | 0–1 | 强度：`1` 完整 VOSR2；`0` 纯双三次基准（不跑模型）；中间值按 `base + strength × (sr − base)` 与双三次基准残差混合 |
+| `attention` | `auto` | `auto` / `sdpa` | 注意力后端：`auto` 在显卡支持（Ampere 及以上、fp16/bf16）且 ComfyUI 的 SageAttention 可用时启用，否则回退 SDPA；`sdpa` 始终用 PyTorch SDPA（数值与参考实现更接近） |
 
 **分块何时需要**
 
 - VOSR 2.0 原生按 ≤512px 训练：输出超过 512px 时不切 DiT 分块，画质会下降（默认已开 `tile_size=512`）。
 - 输出明显超过约 1024px 时整图 VAE 解码容易显存不足（默认已开 `vae_tile_size=1024`）。
 - 整张 latent 能放进一片瓦片时会自动走不分块路径；分块走高斯加权融合，DiT 分块与 VAE 分块互相独立。
+- 批量处理时基准图与推理都逐张进行（同一时刻只有一张图的大图常驻显存），批大小只影响结果数量与 `seed + i` 的取值。
+
+### 性能与细节
+
+- `tile_batch` 只作用于 DiT 瓦片；同一张图的 DINOv2 条件仍逐片计算。显存紧张时保持 `1`。
+- 位置编码（DiT 的 RoPE 表、DINOv2 的 pos_embed 插值）在运行期间缓存，不会每个瓦片重复计算。
+- `attention=auto` 启用 SageAttention 后属低精度注意力，输出与 `sdpa` 有极小数值差异（不是逐位一致）；需要严格对齐参考实现时选 `sdpa`。
+- `strength=0` 不会加载模型；`strength` 在 `align_color` 校色之后做混合。
+
+### 已知限制
+
+以下为 VOSR 2.0 官方文档与 issue 中确认的模型层面限制（与分块参数无关）：
+
+- **原生分辨率上限 512px**：训练分辨率 ≤512px，输出超过 512px 时应保持 `tile_size=512` 分块，否则画质明显下降；分块只能缓解，不能完全消除大图退化。
+- **不是万能修复**：训练目标以 4× 左右放大为主；去模糊、1× 重建（`upscale=1` 纯降噪/保真）效果有限，与 4× 超分表现不一致。
+- **分块边界伪影**：使用 DiT/VAE 分块时，瓦片边界处可能留下轻微接缝（融合权重只能减轻），可增大 `tile_overlap` / `vae_tile_overlap` 缓解。
+- **视频逐帧处理会闪烁**：模型按单张图推理，逐帧直接套用会有帧间闪烁；视频超分权重（VSR）官方仍在训练中。
 
 ---
 
@@ -137,8 +157,9 @@ save_file({k: v.contiguous() for k, v in state.items()}, "dinov2_vitl14.safetens
 - 节点 ID / 类型为 `QG_VOSR2Loader`、`QG_VOSR2Upscale`、`QG_VOSR2_MODEL`，分类 `QG-VOSR2`，带中文语言包。
 - 整图与分块路径都有进度条，分块循环里响应取消中断。
 - 加载器对同一模型包 + 精度做缓存（权重文件不变则复用）。
+- 额外选项：`strength` 与双三次基准的残差混合、`tile_batch` DiT 瓦片批处理、`attention=auto` 在支持的显卡上启用 SageAttention（否则回退 SDPA）、位置编码表缓存。
 
-推理数值与参考实现（同权重、同输入、同种子、同参数）实测一致：整图/分块输出最大绝对误差约 1e-6 量级（fp16 下）；小配置随机权重对照为零误差级。
+推理数值与参考实现（同权重、同输入、同种子、同参数）实测一致：整图/分块输出最大绝对误差约 1e-6 量级（fp16 下）；小配置随机权重对照为零误差级。该对照条件是 `tile_batch=1` 且 `attention=sdpa`；`attention=auto` 在支持的显卡上启用 SageAttention 后会引入低精度注意力误差，`tile_batch>1` 也会有约 1e-4 平均量级的批内数值差异。
 
 ---
 

@@ -74,7 +74,7 @@ def rope_table(side: int, half_dim: int, ref_side: int,
 
 
 class VisionRoPE(nn.Module):
-    """DiT 的二维旋转位置编码：默认缓冲区对齐训练网格，其他尺寸即时生成。"""
+    """DiT 的二维旋转位置编码：默认缓冲区对齐训练网格，其他尺寸即时生成并缓存。"""
 
     def __init__(self, ref_side: int, half_dim: int):
         super().__init__()
@@ -83,12 +83,27 @@ class VisionRoPE(nn.Module):
         cos, sin = rope_table(self.ref_side, self.half_dim, self.ref_side)
         self.register_buffer("freqs_cos", cos)
         self.register_buffer("freqs_sin", sin)
+        # (side, device, dtype) -> (cos, sin)：同一网格/设备/精度只生成（或转换）一次
+        self._table_cache = {}
+
+    def load_state_dict(self, *args, **kwargs):
+        self._table_cache.clear()
+        return super().load_state_dict(*args, **kwargs)
 
     def table(self, side: int, device=None, dtype=torch.float32) -> tuple:
+        key = (int(side), torch.device(device) if device is not None else None, dtype)
+        hit = self._table_cache.get(key)
+        if hit is not None:
+            return hit
         if side == self.ref_side:
-            return (self.freqs_cos.to(device=device, dtype=dtype),
-                    self.freqs_sin.to(device=device, dtype=dtype))
-        return rope_table(side, self.half_dim, self.ref_side, device=device, dtype=dtype)
+            cos = self.freqs_cos.to(device=device, dtype=dtype)
+            sin = self.freqs_sin.to(device=device, dtype=dtype)
+        else:
+            cos, sin = rope_table(side, self.half_dim, self.ref_side, device=device, dtype=dtype)
+        if len(self._table_cache) >= 16:
+            self._table_cache.clear()
+        self._table_cache[key] = (cos, sin)
+        return cos, sin
 
 
 __all__ = ["RMSNorm", "SwiGLU", "rotate_half", "apply_rope", "rope_table", "VisionRoPE"]

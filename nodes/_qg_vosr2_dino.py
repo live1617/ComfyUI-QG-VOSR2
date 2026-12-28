@@ -15,6 +15,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ._qg_vosr2_attn import scaled_dot_product_attention
+
 DINOV2_LARGE = dict(image_size=518, patch=14, dim=1024, depth=24, heads=16, mlp_ratio=4.0)
 
 
@@ -48,7 +50,7 @@ class _VitAttention(nn.Module):
         b, n, c = x.shape
         qkv = self.qkv(x).reshape(b, n, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]
-        out = F.scaled_dot_product_attention(q, k, v)
+        out = scaled_dot_product_attention(q, k, v)
         return self.proj(out.transpose(1, 2).reshape(b, n, c))
 
 
@@ -95,6 +97,12 @@ class QGDinoViT(nn.Module):
         self.blocks = nn.ModuleList(
             [_VitBlock(dim, heads, int(dim * mlp_ratio)) for _ in range(depth)])
         self.norm = nn.LayerNorm(dim, eps=1e-6)
+        # (grid_h, grid_w, dtype, device) -> 插值后的位置表；权重加载后位置表不再变化
+        self._pos_cache = {}
+
+    def load_state_dict(self, *args, **kwargs):
+        self._pos_cache.clear()
+        return super().load_state_dict(*args, **kwargs)
 
     def _position(self, grid_h: int, grid_w: int) -> torch.Tensor:
         """按当前 patch 网格（双三次）插值位置表，返回 (1, 1+gh*gw, dim)。"""
@@ -102,6 +110,10 @@ class QGDinoViT(nn.Module):
         count = grid_h * grid_w
         if count == pe.shape[1] - 1:
             return pe
+        key = (grid_h, grid_w, pe.dtype, pe.device)
+        cached = self._pos_cache.get(key)
+        if cached is not None:
+            return cached
         base = self.base_side
         cls_pe = pe[:, :1]
         patch_pe = pe[:, 1:].float().reshape(1, base, base, self.dim).permute(0, 3, 1, 2)
@@ -112,7 +124,11 @@ class QGDinoViT(nn.Module):
         if resized.shape[-2] != grid_h or resized.shape[-1] != grid_w:
             resized = F.interpolate(patch_pe, size=(grid_h, grid_w), mode="bicubic")
         flat = resized.permute(0, 2, 3, 1).reshape(1, count, self.dim)
-        return torch.cat((cls_pe, flat), dim=1).to(pe.dtype)
+        out = torch.cat((cls_pe, flat), dim=1).to(pe.dtype)
+        if len(self._pos_cache) >= 16:
+            self._pos_cache.clear()
+        self._pos_cache[key] = out
+        return out
 
     def forward(self, x: torch.Tensor, layer: int = 17) -> torch.Tensor:
         b, _, h, w = x.shape
