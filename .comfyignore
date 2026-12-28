@@ -1,0 +1,5 @@
+# Extra files excluded when publishing to the ComfyUI Registry
+# (official mechanism; same syntax as .gitignore).
+tmp/
+backup/
+.backup/

@@ -1,0 +1,70 @@
+{
+  "QG_VOSR2Loader": {
+    "display_name": "VOSR2 模型加载",
+    "description": "VOSR 2.0（一步 1.4B）模型加载器：读取 models/vosr2/<模型包>/ 下的 LightningDiT、Qwen-Image 2D VAE 与 DINOv2-L 视觉编码器，输出可复用的模型对象。同一模型包 + dtype 重复执行时复用已加载实例。",
+    "inputs": {
+      "model": {
+        "name": "模型包",
+        "tooltip": "models/vosr2/ 下的模型包文件夹（含 args.json）；默认 VOSR2。"
+      },
+      "dtype": {
+        "name": "精度",
+        "tooltip": "DiT 与视觉编码器的计算精度；default 跟随 ComfyUI 判定（部分显卡如 GTX 16 系会被判为 fp32，显存不足时请改选 fp16 或 bf16）。VAE 固定 fp32。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "模型",
+        "tooltip": "传给 VOSR2 超分放大节点的模型对象。"
+      }
+    }
+  },
+  "QG_VOSR2Upscale": {
+    "display_name": "VOSR2 超分放大",
+    "description": "VOSR 2.0 一步超分：先把输入双三次放大到目标尺寸，再经 VAE 编码 / DINOv2 条件 / 一步流匹配 / VAE 解码，最后按 wavelet、adain 或 none 与双三次基准做校色。输出超过 512px 建议把分块设为 512；超过约 1024px 再把 VAE 分块设为 1024。",
+    "inputs": {
+      "model": {
+        "name": "模型",
+        "tooltip": "来自 VOSR2 模型加载节点的模型对象。"
+      },
+      "image": {
+        "name": "图像",
+        "tooltip": "待放大的图像批次（RGB）。"
+      },
+      "upscale": {
+        "name": "放大倍率",
+        "tooltip": "输出倍率（1–16，精确尺寸 = 输入 × 倍率）。超过 4 倍时效果视原图而定。"
+      },
+      "seed": {
+        "name": "种子",
+        "tooltip": "latent 噪声种子；批次第 i 张使用 seed + i。"
+      },
+      "color_alignment": {
+        "name": "校色方式",
+        "tooltip": "与双三次基准的校色方式：wavelet（默认，保留高频细节并换低频颜色）/ adain / none（不校色）。"
+      },
+      "tile_size": {
+        "name": "DiT 分块",
+        "tooltip": "DiT 分块边长（像素，建议 512）；0 关闭分块。输出超过 512px 时务必开启。"
+      },
+      "tile_overlap": {
+        "name": "DiT 重叠",
+        "tooltip": "DiT 分块重叠（像素），须小于 DiT 分块。"
+      },
+      "vae_tile_size": {
+        "name": "VAE 分块",
+        "tooltip": "VAE 分块边长（像素，建议 1024）；0 关闭分块、整图一次编解码。"
+      },
+      "vae_tile_overlap": {
+        "name": "VAE 重叠",
+        "tooltip": "VAE 分块重叠（像素），须小于 VAE 分块。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "图像",
+        "tooltip": "放大并校色后的图像批次。"
+      }
+    }
+  }
+}

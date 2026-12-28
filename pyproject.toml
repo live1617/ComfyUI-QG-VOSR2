@@ -1,0 +1,16 @@
+[project]
+name = "comfyui-qg-vosr2"
+description = "QG ComfyUI nodes for VOSR 2.0 one-step image super-resolution (LightningDiT + Qwen-Image 2D VAE + DINOv2-L): model loader and tiled upscale."
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/live1617/ComfyUI-QG-VOSR2"
+
+[tool.comfy]
+PublisherId = "live1617"
+DisplayName = "ComfyUI-QG-VOSR2"

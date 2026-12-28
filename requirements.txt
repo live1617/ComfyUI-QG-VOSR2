@@ -1,0 +1,3 @@
+# Runtime dependencies, read by ComfyUI Manager on install.
+# No extra packages are required: nodes rely on what ComfyUI already ships
+# (torch, safetensors, folder_paths, comfy_api).
