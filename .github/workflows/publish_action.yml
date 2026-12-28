@@ -1,0 +1,32 @@
+name: Publish to Comfy registry
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "pyproject.toml"
+
+jobs:
+  publish-node:
+    name: Publish Custom Node to registry
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      # 直接调用 comfy-cli 官方发布入口（--token 传 Registry 的 personal access token），
+      # 不用已停更的第三方 publish action，避免与新版 CLI 参数脱节。
+      - name: Install comfy-cli
+        run: pip install --upgrade comfy-cli
+
+      - name: Publish to registry
+        # REGISTRY_ACCESS_TOKEN 配在仓库 Settings -> Secrets and variables -> Actions。
+        run: |
+          comfy --skip-prompt --no-enable-telemetry env
+          comfy node publish --token "${{ secrets.REGISTRY_ACCESS_TOKEN }}"
