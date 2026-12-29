@@ -20,6 +20,7 @@ import gc
 import json
 import logging
 import os
+from collections import OrderedDict
 
 import torch
 import torch.nn.functional as F
@@ -34,10 +35,14 @@ FOLDER_KEY = "vosr2"
 DEFAULT_BUNDLE = "VOSR2"
 VAE_SUBDIR = "Qwen-Image-vae-2d"
 VISION_FILENAME = "dinov2_vitl14.safetensors"
+# 官方 one-step 推理同样接受 model.safetensors（如只保留非 EMA 权重时）
 DIT_CANDIDATES = (
     os.path.join("clean_weights", "ema_model.safetensors"),
     os.path.join("checkpoints", "ema_model.safetensors"),
     "ema_model.safetensors",
+    os.path.join("clean_weights", "model.safetensors"),
+    os.path.join("checkpoints", "model.safetensors"),
+    "model.safetensors",
 )
 
 # VOSR 2.0（一步 1.4B）固定结构签名（与官方 args.json 对照）；与其它 VOSR 版本或自训练权重不混用
@@ -63,7 +68,11 @@ _PREFIX_STRIP = ("module.", "_orig_mod.", "ema_model.")
 _TRAIN_ONLY_KEYS = {"n_averaged", "step_count", "decay"}
 
 _REGISTERED = False
-_RUNTIME_CACHE = {"key": None, "runtime": None}
+# 已加载运行时缓存（LRU，队尾最新）：同一 (bundle, dtype, 文件签名) 直接复用。
+# 保留 2 槽：交替使用两种 dtype / 两个模型包时不必每次重读约 3.6GB 权重；
+# 每槽在 CPU 侧约占 3.6GB 内存，加载新槽前会先驱逐并释放最久未用的槽。
+_MAX_RUNTIME_SLOTS = 2
+_RUNTIME_CACHE = OrderedDict()
 
 
 # --------------------------------------------------------------------------
@@ -188,8 +197,8 @@ def locate_files(bundle_dir: str) -> dict:
             break
     if dit_path is None:
         raise FileNotFoundError(
-            "QG-VOSR2: %s 下没有 ema_model.safetensors（查过 clean_weights/、checkpoints/ 与根目录）。\n%s"
-            % (bundle_dir, _DOWNLOAD_HINT))
+            "QG-VOSR2: %s 下没有 ema_model.safetensors 或 model.safetensors（查过 clean_weights/、"
+            "checkpoints/ 与根目录）。\n%s" % (bundle_dir, _DOWNLOAD_HINT))
 
     vae_dir = os.path.join(bundle_dir, VAE_SUBDIR)
     vae_cfg = os.path.join(vae_dir, "config.json")
@@ -307,10 +316,44 @@ class Vosr2Runtime:
         self.vision_size = int(args.get("dinov2_size", 448))
         self.load_device = mm.get_torch_device()
         self.offload_device = mm.unet_offload_device()
+        self._compiled = {}
+        self._compile_failed = set()
         self._patchers = {}
         for role, module in (("dit", dit), ("vae", vae), ("vision", vision)):
             self._patchers[role] = patcher_mod.ModelPatcher(
                 module, load_device=self.load_device, offload_device=self.offload_device)
+
+    def enable_compile(self, mode: str) -> None:
+        """实验性 torch.compile：仅包装 DiT / DINOv2 的可执行入口，ModelPatcher 仍管理原模块。"""
+        if mode == "off":
+            return
+        roles = []
+        if mode in ("dit", "all"):
+            roles.append("dit")
+        if mode in ("vision", "all"):
+            roles.append("vision")
+        for role in roles:
+            if role in self._compiled or role in self._compile_failed:
+                continue
+            try:
+                self._compiled[role] = torch.compile(getattr(self, role))
+                logging.info("[QG-VOSR2] 已启用实验性 torch.compile：%s", role)
+            except Exception as exc:
+                self._compile_failed.add(role)
+                logging.warning("[QG-VOSR2] torch.compile(%s) 不可用，回退原模块：%s", role, exc)
+
+    def _forward(self, role: str, *args, **kwargs):
+        """优先走编译包装；首次运行期失败时自动回退原模块一次。"""
+        compiled = self._compiled.get(role)
+        if compiled is None:
+            return getattr(self, role)(*args, **kwargs)
+        try:
+            return compiled(*args, **kwargs)
+        except Exception as exc:
+            logging.warning("[QG-VOSR2] torch.compile(%s) 运行失败，回退原模块：%s", role, exc)
+            self._compiled.pop(role, None)
+            self._compile_failed.add(role)
+            return getattr(self, role)(*args, **kwargs)
 
     def _activate(self, role: str):
         import comfy.model_management as mm
@@ -321,10 +364,11 @@ class Vosr2Runtime:
         return getattr(self, role), mm.get_torch_device()
 
     # ---- 组件操作（管线只通过下面几个方法使用模型） ----
-    def vae_encode(self, x_pm1: torch.Tensor, tile_size: int, tile_overlap: int):
+    def vae_encode(self, x_pm1: torch.Tensor, tile_size: int, tile_overlap: int,
+                   amp_dtype=None):
         model, device = self._activate("vae")
         z, mean, inv_std = pipe.encode_latent(
-            model, x_pm1.to(device=device), tile_size, tile_overlap)
+            model, x_pm1.to(device=device), tile_size, tile_overlap, amp_dtype=amp_dtype)
         return z, mean, inv_std
 
     def vae_decode(self, z_norm: torch.Tensor, mean, inv_std,
@@ -342,7 +386,7 @@ class Vosr2Runtime:
         mean = torch.tensor((0.485, 0.456, 0.406), device=device, dtype=x.dtype).view(1, 3, 1, 1)
         std = torch.tensor((0.229, 0.224, 0.225), device=device, dtype=x.dtype).view(1, 3, 1, 1)
         x = (x - mean) / std
-        feats = model(x.to(model.pos_embed.dtype), layer=self.vision_layer)
+        feats = self._forward("vision", x.to(model.pos_embed.dtype), layer=self.vision_layer)
         return [feats]
 
     def dit_velocity(self, inp: torch.Tensor, cond: list) -> torch.Tensor:
@@ -351,7 +395,7 @@ class Vosr2Runtime:
         inp = inp.to(device=device, dtype=dtype)
         cond = [c.to(device=device, dtype=dtype) for c in cond]
         t = torch.ones((inp.shape[0],), device=device, dtype=dtype)
-        return model(inp, t, cond)
+        return self._forward("dit", inp, t, cond)
 
     def denoise_step(self, lq_latent: torch.Tensor, noise: torch.Tensor, cond: list) -> torch.Tensor:
         """一步欧拉：t=1 → 0，sr = z - v(cat([lq, z]), t=1, cond)。"""
@@ -359,6 +403,34 @@ class Vosr2Runtime:
         pair = torch.cat([lq_latent.to(self.load_device), z], dim=1)
         velocity = self.dit_velocity(pair, cond)
         return z - velocity
+
+    def release(self) -> None:
+        """运行时被缓存驱逐时调用：从 ComfyUI 已加载列表卸载并清空位置编码缓存。"""
+        try:
+            import comfy.model_management as mm
+            loaded = getattr(mm, "current_loaded_models", None)
+            if isinstance(loaded, list):
+                patchers = tuple(self._patchers.values())
+                keep = []
+                for lm in loaded:
+                    if any(getattr(lm, "model", None) is p for p in patchers):
+                        try:
+                            lm.model_unload()
+                        except Exception:
+                            pass
+                    else:
+                        keep.append(lm)
+                loaded[:] = keep
+            mm.soft_empty_cache()
+        except Exception:
+            pass
+        for module in (self.dit, self.vision):
+            clear = getattr(module, "clear_location_cache", None)
+            if callable(clear):
+                try:
+                    clear()
+                except Exception:
+                    pass
 
 
 # --------------------------------------------------------------------------
@@ -373,8 +445,18 @@ def _signature(files: dict) -> tuple:
     return tuple(out)
 
 
+def _dispose_runtime(runtime) -> None:
+    """释放一个被驱逐的运行时（通知 ComfyUI 卸载、清位置缓存）。"""
+    release = getattr(runtime, "release", None)
+    if callable(release):
+        try:
+            release()
+        except Exception:
+            pass
+
+
 def load_runtime(model_name: str, dtype_choice: str = "default") -> Vosr2Runtime:
-    """解析 bundle、校验配置并加载三件套；同路径同 dtype 且文件未变时复用上次实例。"""
+    """解析 bundle、校验配置并加载三件套；同路径同 dtype 且文件未变时复用缓存（LRU 2 槽）。"""
     import comfy.model_management as mm
 
     bundle_dir = resolve_bundle(model_name)
@@ -383,9 +465,17 @@ def load_runtime(model_name: str, dtype_choice: str = "default") -> Vosr2Runtime
     compute_dtype = resolve_dtype(dtype_choice, mm.get_torch_device())
 
     key = (bundle_dir, str(compute_dtype), _signature(files))
-    cached = _RUNTIME_CACHE.get("runtime")
-    if cached is not None and _RUNTIME_CACHE.get("key") == key:
+    cached = _RUNTIME_CACHE.get(key)
+    if cached is not None:
+        _RUNTIME_CACHE.move_to_end(key)
         return cached
+
+    # 加载新权重前先驱逐最久未用的槽，避免新旧两套权重同时占内存
+    while len(_RUNTIME_CACHE) >= _MAX_RUNTIME_SLOTS:
+        _, old_runtime = _RUNTIME_CACHE.popitem(last=False)
+        _dispose_runtime(old_runtime)
+        del old_runtime
+        gc.collect()
 
     logging.info("[QG-VOSR2] 加载模型包 %s（DiT/视觉编码器 dtype=%s，VAE fp32）...",
                  bundle_dir, compute_dtype)
@@ -396,8 +486,7 @@ def load_runtime(model_name: str, dtype_choice: str = "default") -> Vosr2Runtime
         vision = load_vision(files["vision"], compute_dtype)
         vae = load_vae2d(files["vae_dir"])
     runtime = Vosr2Runtime(args, dit, vae, vision, compute_dtype)
-    _RUNTIME_CACHE["key"] = key
-    _RUNTIME_CACHE["runtime"] = runtime
+    _RUNTIME_CACHE[key] = runtime
     return runtime
 
 

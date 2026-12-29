@@ -10,18 +10,35 @@ from __future__ import annotations
 
 import logging
 import math
+from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
 
-from ._qg_vosr2_attn import ATTENTION_MODES, set_attention_mode
+from ._qg_vosr2_advice import warn_vram_advice
+from ._qg_vosr2_attn import (
+    ATTENTION_MODES, mark_sage_broken, sage_calls, set_attention_mode,
+)
 
 AE_SCALE = 8        # Qwen 2D VAE 空间压缩倍数
 DIT_PATCH = 2       # DiT patch 边长（latent 空间）
 PAD_MULTIPLE = AE_SCALE * DIT_PATCH  # 16
 COLOR_MODES = ("wavelet", "adain", "none")
+VAE_ENCODE_AMPS = ("fp32", "bf16")  # fp16 在 512px+ 实测产出 NaN，不开放
+COMPILE_MODES = ("off", "dit", "vision", "all")
 COLOR_SIGMA = 5.0
 TILE_BLEND_VAR = 0.01
+
+
+def resolve_encode_amp(name: str):
+    """选项名 → autocast dtype；fp32 返回 None（不启用 autocast）。"""
+    name = str(name)
+    if name == "fp32":
+        return None
+    if name == "bf16":
+        return torch.bfloat16
+    raise ValueError("QG-VOSR2: vae_encode_amp 只能是 %s，收到 %r"
+                     % ("/".join(VAE_ENCODE_AMPS), name))
 
 
 # --------------------------------------------------------------------------
@@ -163,20 +180,25 @@ def _latent_stats(vae, device):
     return mean, inv_std
 
 
-def _encode_plain(vae, x_pm1: torch.Tensor):
+def _encode_plain(vae, x_pm1: torch.Tensor, amp_dtype=None):
     mean, inv_std = _latent_stats(vae, x_pm1.device)
-    z = vae.encode_mean(x_pm1)
-    return (z - mean) * inv_std, mean, inv_std
+    # 仅在 CUDA 上启用 autocast；权重保持 fp32，不落低精度副本
+    ctx = (torch.autocast(device_type="cuda", dtype=amp_dtype)
+           if amp_dtype is not None and x_pm1.device.type == "cuda" else nullcontext())
+    with ctx:
+        z = vae.encode_mean(x_pm1)
+    return (z.float() - mean) * inv_std, mean, inv_std
 
 
 def _decode_plain(vae, z_norm: torch.Tensor, mean, inv_std) -> torch.Tensor:
     return vae.decode(z_norm / inv_std + mean)
 
 
-def encode_latent(vae, x_pm1: torch.Tensor, tile_size: int = 0, tile_overlap: int = 0):
+def encode_latent(vae, x_pm1: torch.Tensor, tile_size: int = 0, tile_overlap: int = 0,
+                  amp_dtype=None):
     """x_pm1: (B, 3, H, W) 在 [-1, 1]。返回 (归一化 latent, mean, inv_std)。"""
     if not tile_size or tile_size <= 0:
-        return _encode_plain(vae, x_pm1)
+        return _encode_plain(vae, x_pm1, amp_dtype)
 
     orig_h, orig_w = x_pm1.shape[-2], x_pm1.shape[-1]
     pad, _, _ = pad_to_multiple(x_pm1, AE_SCALE)
@@ -185,7 +207,7 @@ def encode_latent(vae, x_pm1: torch.Tensor, tile_size: int = 0, tile_overlap: in
     # （vae_tile_shape 会把边长夹到 min(lh, lw)，直接拿它判断会把矩形小图误切多块）。
     full_lt = max(tile_size // AE_SCALE, 1)
     if lh <= full_lt and lw <= full_lt:
-        return _encode_plain(vae, pad)
+        return _encode_plain(vae, pad, amp_dtype)
     lt, lo = vae_tile_shape(tile_size, tile_overlap, lh, lw)
 
     ys = tile_positions(lh, lt, lo)
@@ -197,7 +219,7 @@ def encode_latent(vae, x_pm1: torch.Tensor, tile_size: int = 0, tile_overlap: in
         for wi in xs:
             tile = pad[:, :, hi * AE_SCALE:(hi + lt) * AE_SCALE,
                        wi * AE_SCALE:(wi + lt) * AE_SCALE]
-            z_tile, mean, inv_std = _encode_plain(vae, tile)
+            z_tile, mean, inv_std = _encode_plain(vae, tile, amp_dtype)
             if acc is None:
                 acc = torch.zeros(z_tile.shape[0], z_tile.shape[1], lh, lw,
                                   dtype=z_tile.dtype, device=z_tile.device)
@@ -242,7 +264,8 @@ def decode_latent(vae, z_norm: torch.Tensor, mean, inv_std,
 # --------------------------------------------------------------------------
 def check_settings(upscale: int, color_alignment: str, tile_size: int, tile_overlap: int,
                    vae_tile_size: int, vae_tile_overlap: int,
-                   tile_batch: int = 1, strength: float = 1.0, attention: str = "auto") -> None:
+                   tile_batch: int = 1, strength: float = 1.0, attention: str = "sdpa",
+                   vae_encode_amp: str = "fp32", torch_compile: str = "off") -> None:
     if int(upscale) < 1 or int(upscale) > 16:
         raise ValueError("QG-VOSR2: upscale 必须在 1–16 之间，收到 %r" % (upscale,))
     if tile_size < 0 or tile_size > 4096:
@@ -276,6 +299,12 @@ def check_settings(upscale: int, color_alignment: str, tile_size: int, tile_over
     if attention not in ATTENTION_MODES:
         raise ValueError("QG-VOSR2: attention 只能是 %s，收到 %r"
                          % ("/".join(ATTENTION_MODES), attention))
+    if vae_encode_amp not in VAE_ENCODE_AMPS:
+        raise ValueError("QG-VOSR2: vae_encode_amp 只能是 %s，收到 %r"
+                         % ("/".join(VAE_ENCODE_AMPS), vae_encode_amp))
+    if torch_compile not in COMPILE_MODES:
+        raise ValueError("QG-VOSR2: torch_compile 只能是 %s，收到 %r"
+                         % ("/".join(COMPILE_MODES), torch_compile))
 
 
 def _progress_ticker(total: int):
@@ -302,6 +331,22 @@ def _interrupt():
         pass
 
 
+# CUDA 显存不足的异常类型（torch 2.x 提供 torch.OutOfMemoryError，老版本只保证 cuda 别名）
+_OOM_ERRORS = tuple(dict.fromkeys(
+    cls for cls in (getattr(torch, "OutOfMemoryError", None),
+                    getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None))
+    if isinstance(cls, type)
+)) or (RuntimeError,)
+
+
+def _empty_cache():
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def count_dit_tiles(h: int, w: int, tile_size: int, tile_overlap: int) -> int:
     ph = h + (-h) % PAD_MULTIPLE
     pw = w + (-w) % PAD_MULTIPLE
@@ -314,13 +359,13 @@ def count_dit_tiles(h: int, w: int, tile_size: int, tile_overlap: int) -> int:
 
 
 def _run_untiled(runtime, base: torch.Tensor, seed: int, vae_ts: int, vae_ov: int,
-                 tick) -> torch.Tensor:
+                 tick, amp_dtype=None) -> torch.Tensor:
     b, _, h, w = base.shape
     padded, _, _ = pad_to_multiple(base, PAD_MULTIPLE)
     square_pad = pad_to_square(padded)
     x_pm1 = square_pad * 2.0 - 1.0
 
-    lq, mean, inv_std = runtime.vae_encode(x_pm1, vae_ts, vae_ov)
+    lq, mean, inv_std = runtime.vae_encode(x_pm1, vae_ts, vae_ov, amp_dtype=amp_dtype)
     cond = runtime.vision_condition(square_pad)
     noise = torch.stack(
         [seeded_noise(lq.shape[1:], seed + i, lq.device, lq.dtype) for i in range(b)], dim=0)
@@ -330,89 +375,207 @@ def _run_untiled(runtime, base: torch.Tensor, seed: int, vae_ts: int, vae_ov: in
     return dec[:, :, :h, :w]
 
 
-def _run_tiled_item(runtime, item: torch.Tensor, seed: int, tile_size: int, tile_overlap: int,
-                    vae_ts: int, vae_ov: int, tick, tile_batch: int = 1) -> torch.Tensor:
-    """单张图的分块路径（先补到 16 倍数，可不必先补方形）。
+def _run_tiled_batch(runtime, items: list, seeds: list, tile_size: int, tile_overlap: int,
+                     vae_ts: int, vae_ov: int, tick, tile_batch: int = 1,
+                     amp_dtype=None) -> list:
+    """一批同尺寸图的分块路径（先补到 16 倍数，可不必先补方形），阶段化执行。
 
-    tile_batch > 1 时把相邻的若干 DiT 瓦片拼成一个 batch 送入骨干；
-    所有瓦片 latent 尺寸相同（lt×lt），条件 token 数也相同，可直接堆叠。
+    阶段顺序：全部 VAE 编码 → 全部 DINOv2 条件 → 全部 DiT 瓦片 → 全部 VAE 解码，
+    同一 phase 内连续处理所有图，模型在 GPU 上的换入换出次数从 O(批大小) 降到常数级。
+    中间结果暂存 CPU（基准图 / latent / 条件），GPU 上同一时刻只有当前阶段的张量。
+
+    单张图时与旧版逐张流程的操作顺序完全相同（逐位一致）。``tile_batch > 1`` 时把相邻的
+    若干 DiT 瓦片（以及相应数量的 DINOv2 瓦片）拼成一个 batch 送入；显存不足时自动回退
+    逐片重试。所有瓦片 latent 尺寸相同（lt×lt）、条件 token 数也相同，可直接堆叠。
+
+    ``items``: 每项 (1, 3, H, W) 浮点张量（CPU/GPU 均可）；返回每张图的 [-1, 1] 结果（CPU）。
     """
-    _, _, h, w = item.shape
-    padded, _, _ = pad_to_multiple(item, PAD_MULTIPLE)
-    lh, lw = padded.shape[2] // AE_SCALE, padded.shape[3] // AE_SCALE
+    if not items:
+        return []
+    device = runtime.load_device
     full_lt = max((tile_size // AE_SCALE // DIT_PATCH) * DIT_PATCH, DIT_PATCH)
+    step = max(int(tile_batch), 1)
 
-    if lh <= full_lt and lw <= full_lt:
-        # 整张图（补成方形后）放得进一个 DiT 瓦片：按 untiled 的方形流程执行
-        # （dit_tile_shape 会把边长夹到 min(lh, lw)，不能用它判定：矩形小图会被误切多块）。
-        sq = pad_to_square(padded)
-        lq, mean, inv_std = runtime.vae_encode(sq * 2.0 - 1.0, vae_ts, vae_ov)
-        cond = runtime.vision_condition(sq)
-        noise = seeded_noise(lq.shape[1:], seed, lq.device, lq.dtype).unsqueeze(0)
-        sr = runtime.denoise_step(lq, noise, cond)
-        tick(1)
-    else:
-        lt, lo = dit_tile_shape(tile_size, tile_overlap, lh, lw)
-        lq, mean, inv_std = runtime.vae_encode(padded * 2.0 - 1.0, vae_ts, vae_ov)
-        channels = lq.shape[1]
-        ys = tile_positions(lh, lt, lo)
-        xs = tile_positions(lw, lt, lo)
-        cond_tiles = {}
-        for hi in ys:
-            for wi in xs:
-                _interrupt()
-                cond_tiles[(hi, wi)] = runtime.vision_condition(
-                    padded[:, :, hi * AE_SCALE:(hi + lt) * AE_SCALE,
-                           wi * AE_SCALE:(wi + lt) * AE_SCALE])
+    prep = []
+    for item, seed in zip(items, seeds):
+        src = item.detach().float().cpu()
+        padded, h, w = pad_to_multiple(src, PAD_MULTIPLE)
+        lh, lw = padded.shape[2] // AE_SCALE, padded.shape[3] // AE_SCALE
+        fast_item = lh <= full_lt and lw <= full_lt
+        entry = {"padded": padded, "h": h, "w": w, "lh": lh, "lw": lw, "seed": seed,
+                 # 整张图（补成方形后）放得进一个 DiT 瓦片则按方形整图流程执行
+                 # （dit_tile_shape 会把边长夹到 min(lh, lw)，不能用它判定：矩形小图会被误切多块）。
+                 "fast": fast_item}
+        if fast_item:
+            entry["sq"] = pad_to_square(padded)
+        prep.append(entry)
+    fast = prep[0]["fast"]
+    if any(p["fast"] != fast for p in prep):
+        # 同批尺寸必然相同，正常不会走到这里；万一混合则逐张处理，保证正确性
+        return [_run_tiled_batch(runtime, [item], [seed], tile_size, tile_overlap,
+                                 vae_ts, vae_ov, tick, tile_batch, amp_dtype)[0]
+                for item, seed in zip(items, seeds)]
 
-        noise = seeded_noise((channels, lh, lw), seed, lq.device, lq.dtype).unsqueeze(0)
-        z = noise
-        acc = torch.zeros_like(lq)
-        wacc = torch.zeros_like(lq)
-        window = smooth_window(lt, lt, device=lq.device)
-        cells = [(hi, wi) for hi in ys for wi in xs]
-        step = max(int(tile_batch), 1)
-        for start in range(0, len(cells), step):
+    # ---- 阶段 1：VAE 编码 ----
+    for p in prep:
+        _interrupt()
+        x = (p["sq"] if fast else p["padded"]).to(device) * 2.0 - 1.0
+        lq, mean, inv_std = runtime.vae_encode(x, vae_ts, vae_ov, amp_dtype=amp_dtype)
+        p["lq"] = lq.cpu()
+        p["mean"] = mean.cpu()
+        p["inv_std"] = inv_std.cpu()
+        del x, lq
+
+    if fast:
+        # ---- 阶段 2a：DINOv2 条件（整图） ----
+        for p in prep:
             _interrupt()
-            group = cells[start:start + step]
-            if len(group) == 1:
-                hi, wi = group[0]
-                he, we = hi + lt, wi + lt
-                pair = torch.cat([lq[:, :, hi:he, wi:we], z[:, :, hi:he, wi:we]], dim=1)
-                velocity = runtime.dit_velocity(pair, cond_tiles[(hi, wi)])
-                acc[:, :, hi:he, wi:we] += velocity.to(acc.dtype) * window
-                wacc[:, :, hi:he, wi:we] += window
-            else:
-                pairs = torch.cat(
-                    [torch.cat([lq[:, :, hi:hi + lt, wi:wi + lt], z[:, :, hi:hi + lt, wi:wi + lt]], dim=1)
-                     for hi, wi in group], dim=0)
-                n_cond = len(cond_tiles[group[0]])
-                cond = [torch.cat([cond_tiles[key][k] for key in group], dim=0)
-                        for k in range(n_cond)]
-                velocity = runtime.dit_velocity(pairs, cond)
-                for j, (hi, wi) in enumerate(group):
-                    acc[:, :, hi:hi + lt, wi:wi + lt] += velocity[j:j + 1].to(acc.dtype) * window
-                    wacc[:, :, hi:hi + lt, wi:wi + lt] += window
-            tick(len(group))
-        sr = z - acc / wacc
+            cond = runtime.vision_condition(p["sq"].to(device))
+            p["cond"] = [t.cpu() for t in cond]
+            p.pop("padded", None)
+        # ---- 阶段 3a：一步流匹配（每图 1 个 DiT 瓦片） ----
+        for p in prep:
+            _interrupt()
+            lq = p["lq"].to(device)
+            cond = [t.to(device) for t in p["cond"]]
+            noise = seeded_noise(lq.shape[1:], p["seed"], lq.device, lq.dtype).unsqueeze(0)
+            sr = runtime.denoise_step(lq, noise, cond)
+            tick(1)
+            p["sr"] = sr.cpu()
+            p["cond"] = None
+            del lq, cond, noise, sr
+    else:
+        lt, lo = dit_tile_shape(tile_size, tile_overlap, prep[0]["lh"], prep[0]["lw"])
+        ys = tile_positions(prep[0]["lh"], lt, lo)
+        xs = tile_positions(prep[0]["lw"], lt, lo)
+        cells = [(hi, wi) for hi in ys for wi in xs]
 
-    dec = runtime.vae_decode(sr, mean, inv_std, vae_ts, vae_ov)
-    return dec[:, :, :h, :w]
+        # ---- 阶段 2b：DINOv2 条件（逐瓦片；tile_batch>1 时相邻瓦片堆叠成批） ----
+        for p in prep:
+            crops = [p["padded"][:, :, hi * AE_SCALE:(hi + lt) * AE_SCALE,
+                                wi * AE_SCALE:(wi + lt) * AE_SCALE] for hi, wi in cells]
+            cond_tiles = {}
+            start = 0
+            step_v = step
+            while start < len(cells):
+                _interrupt()
+                idx = list(range(start, min(start + step_v, len(cells))))
+                group = [crops[j] for j in idx]
+                stacked = cond = None
+                try:
+                    if len(group) == 1:
+                        cond = runtime.vision_condition(group[0].to(device))
+                        cond_tiles[cells[idx[0]]] = [t.cpu() for t in cond]
+                    else:
+                        stacked = torch.cat(group, dim=0).to(device)
+                        cond = runtime.vision_condition(stacked)
+                        for j, cell_idx in enumerate(idx):
+                            cond_tiles[cells[cell_idx]] = [t[j:j + 1].cpu() for t in cond]
+                    start += len(idx)
+                except _OOM_ERRORS:
+                    if len(group) == 1:
+                        raise
+                    stacked = cond = None
+                    logging.warning("QG-VOSR2: DINOv2 瓦片批处理显存不足（tile_batch=%d），回退逐片。",
+                                    step_v)
+                    step_v = 1
+                    _empty_cache()
+            p["cond_tiles"] = cond_tiles
+            del crops
+            p.pop("padded", None)
+
+        # ---- 阶段 3b：一步流匹配（逐瓦片，高斯加权融合） ----
+        for p in prep:
+            _interrupt()
+            lq = p["lq"].to(device)
+            channels = lq.shape[1]
+            noise = seeded_noise((channels, p["lh"], p["lw"]), p["seed"],
+                                 lq.device, lq.dtype).unsqueeze(0)
+            z = noise
+            acc = torch.zeros_like(lq)
+            wacc = torch.zeros_like(lq)
+            window = smooth_window(lt, lt, device=lq.device)
+            cond_tiles = p["cond_tiles"]
+            start = 0
+            step_d = step
+            while start < len(cells):
+                _interrupt()
+                group = cells[start:start + step_d]
+                pairs = cond = velocity = None
+                try:
+                    if len(group) == 1:
+                        hi, wi = group[0]
+                        he, we = hi + lt, wi + lt
+                        pairs = torch.cat([lq[:, :, hi:he, wi:we], z[:, :, hi:he, wi:we]], dim=1)
+                        cond = [t.to(device) for t in cond_tiles[group[0]]]
+                        velocity = runtime.dit_velocity(pairs, cond)
+                        acc[:, :, hi:he, wi:we] += velocity.to(acc.dtype) * window
+                        wacc[:, :, hi:he, wi:we] += window
+                    else:
+                        pairs = torch.cat(
+                            [torch.cat([lq[:, :, hi:hi + lt, wi:wi + lt],
+                                        z[:, :, hi:hi + lt, wi:wi + lt]], dim=1)
+                             for hi, wi in group], dim=0)
+                        n_cond = len(cond_tiles[group[0]])
+                        cond = [torch.cat([cond_tiles[key][k].to(device) for key in group], dim=0)
+                                for k in range(n_cond)]
+                        velocity = runtime.dit_velocity(pairs, cond)
+                        for j, (hi, wi) in enumerate(group):
+                            acc[:, :, hi:hi + lt, wi:wi + lt] += velocity[j:j + 1].to(acc.dtype) * window
+                            wacc[:, :, hi:hi + lt, wi:wi + lt] += window
+                    tick(len(group))
+                    start += len(group)
+                except _OOM_ERRORS:
+                    if len(group) == 1:
+                        raise
+                    # 释放本次批张量后降级为逐片，稍后从同一位置重试
+                    pairs = cond = velocity = None
+                    logging.warning("QG-VOSR2: DiT 瓦片批处理显存不足（tile_batch=%d），回退逐片。",
+                                    step_d)
+                    step_d = 1
+                    _empty_cache()
+            sr = z - acc / wacc
+            p["sr"] = sr.cpu()
+            p["cond_tiles"] = None
+            del lq, z, acc, wacc, sr
+
+    # ---- 阶段 4：VAE 解码 ----
+    for p in prep:
+        _interrupt()
+        dec = runtime.vae_decode(p["sr"], p["mean"], p["inv_std"], vae_ts, vae_ov)
+        p["out"] = dec[:, :, :p["h"], :p["w"]].cpu()
+        del dec, p["sr"], p["lq"], p["mean"], p["inv_std"]
+        p.pop("padded", None); p.pop("sq", None); p.pop("cond", None)
+    return [p["out"] for p in prep]
+
+
+def _run_tiled_item(runtime, item: torch.Tensor, seed: int, tile_size: int, tile_overlap: int,
+                    vae_ts: int, vae_ov: int, tick, tile_batch: int = 1,
+                    amp_dtype=None) -> torch.Tensor:
+    """单张图的分块路径（``_run_tiled_batch`` 的单图包装，保留供测试与兼容调用）。"""
+    return _run_tiled_batch(runtime, [item], [seed], tile_size, tile_overlap,
+                            vae_ts, vae_ov, tick, tile_batch, amp_dtype)[0]
 
 
 def run_upscale(runtime, image: torch.Tensor, upscale: int = 4, seed: int = 42,
                 color_alignment: str = "wavelet", tile_size: int = 0, tile_overlap: int = 32,
                 vae_tile_size: int = 0, vae_tile_overlap: int = 32,
                 tile_batch: int = 1, strength: float = 1.0,
-                attention: str = "auto") -> torch.Tensor:
+                attention: str = "sdpa", vae_encode_amp: str = "fp32",
+                torch_compile: str = "off") -> torch.Tensor:
     """VOSR2 一步超分入口：image (B, H, W, 3) [0,1] → (B, H*k, W*k, 3) [0,1]。
 
     strength: 1.0 为完整 VOSR2；0.0 为纯双三次基准（不跑模型）；之间为与双三次基准的
     残差混合（对校色后的输出做 ``base + strength * (sr - base)``）。
-    attention: "auto" 在支持的显卡/精度上启用 SageAttention，"sdpa" 始终用 PyTorch SDPA。
+    attention: "sdpa"（默认）始终用 PyTorch SDPA；"auto" 仅在 ComfyUI 以
+    ``--use-sage-attention`` 启动、显卡为 Ampere 及以上且为 fp16/bf16 时尝试 SageAttention，
+    失败或输出含 NaN/Inf 时自动回退 SDPA。
+    vae_encode_amp: "fp32"（默认）或 "bf16" autocast 编码；bf16 输出非有限时自动回退 fp32。
+    torch_compile: "off"（默认）/ "dit" / "vision" / "all" 的实验性编译开关，失败自动回退。
     """
     check_settings(upscale, color_alignment, tile_size, tile_overlap, vae_tile_size, vae_tile_overlap,
-                   tile_batch=tile_batch, strength=strength, attention=attention)
+                   tile_batch=tile_batch, strength=strength, attention=attention,
+                   vae_encode_amp=vae_encode_amp, torch_compile=torch_compile)
     if image is None or not torch.is_tensor(image):
         raise ValueError("QG-VOSR2: 需要 IMAGE 输入")
     if image.ndim != 4:
@@ -422,6 +585,8 @@ def run_upscale(runtime, image: torch.Tensor, upscale: int = 4, seed: int = 42,
     b, h0, w0, _ = image.shape
     if b < 1 or h0 < 1 or w0 < 1:
         raise ValueError("QG-VOSR2: IMAGE 尺寸非法: %r" % (tuple(image.shape),))
+    if not bool(torch.isfinite(image).all()):
+        raise ValueError("QG-VOSR2: IMAGE 输入包含 NaN 或 Inf")
 
     device = runtime.load_device
     target = (h0 * upscale, w0 * upscale)
@@ -436,6 +601,12 @@ def run_upscale(runtime, image: torch.Tensor, upscale: int = 4, seed: int = 42,
         base = _bicubic(image.detach().float().movedim(-1, 1).to(device))
         return base.cpu().movedim(1, -1).contiguous()
     set_attention_mode(attention)
+    amp_dtype = resolve_encode_amp(vae_encode_amp)
+    if torch_compile != "off" and hasattr(runtime, "enable_compile"):
+        runtime.enable_compile(torch_compile)
+    # 只读显存建议（不改写用户参数）；可用 QG_VOSR2_NO_VRAM_ADVICE=1 静默
+    warn_vram_advice(th, tw, tile_size, vae_tile_size, tile_batch,
+                     getattr(runtime, "compute_dtype", None))
 
     if tile_size == 0 and (th > 512 or tw > 512):
         logging.warning(
@@ -444,37 +615,54 @@ def run_upscale(runtime, image: torch.Tensor, upscale: int = 4, seed: int = 42,
     if vae_tile_size == 0 and (th > 1024 or tw > 1024):
         logging.warning(
             "QG-VOSR2: 输出 %dx%d 且 vae_tile_size=0（关闭 VAE 分块），整图一次性解码"
-            "很容易显存不足；建议设 vae_tile_size=1024。", tw, th)
+            "很容易显存不足；建议设 vae_tile_size=512。", tw, th)
 
     def _blend(base01: torch.Tensor, sr01: torch.Tensor) -> torch.Tensor:
         if strength >= 1.0:
             return sr01
         return (base01 + strength * (sr01 - base01)).clamp(0.0, 1.0)
 
-    if tile_size > 0:
-        total_ticks = b * count_dit_tiles(th, tw, tile_size, tile_overlap)
-        tick = _progress_ticker(total_ticks)
-        items = []
-        # 逐 item 放大基准并推理：整批大图基准常驻显存会随批大小成倍增长
-        for i in range(b):
-            _interrupt()
-            src_i = image[i:i + 1].detach().float().movedim(-1, 1).to(device)
-            base_i = _bicubic(src_i)
-            item_pm1 = _run_tiled_item(runtime, base_i, seed + i, tile_size, tile_overlap,
-                                       vae_tile_size, vae_tile_overlap, tick, tile_batch=tile_batch)
-            item01 = ((item_pm1.clamp(-1.0, 1.0) + 1.0) / 2.0).cpu()
-            base_cpu = base_i.cpu()
-            items.append(_blend(base_cpu, align_color(item01, base_cpu, color_alignment)))
-            del src_i, base_i
-        out01 = torch.cat(items, dim=0)
-    else:
+    def _infer() -> torch.Tensor:
+        if tile_size > 0:
+            total_ticks = b * count_dit_tiles(th, tw, tile_size, tile_overlap)
+            tick = _progress_ticker(total_ticks)
+            # 基准图在 GPU 上双三次放大后立刻转存 CPU：整批大图不会常驻显存
+            bases = []
+            for i in range(b):
+                _interrupt()
+                src_i = image[i:i + 1].detach().float().movedim(-1, 1).to(device)
+                bases.append(_bicubic(src_i).cpu())
+                del src_i
+            outs = _run_tiled_batch(runtime, bases, [seed + i for i in range(b)],
+                                    tile_size, tile_overlap, vae_tile_size, vae_tile_overlap,
+                                    tick, tile_batch, amp_dtype=amp_dtype)
+            items = []
+            for i in range(b):
+                item01 = (outs[i].clamp(-1.0, 1.0) + 1.0) / 2.0
+                items.append(_blend(bases[i], align_color(item01, bases[i], color_alignment)))
+            return torch.cat(items, dim=0)
         src = image.detach().float().movedim(-1, 1).to(device)
         base = _bicubic(src)
         tick = _progress_ticker(max(1, b))
-        pm1 = _run_untiled(runtime, base, seed, vae_tile_size, vae_tile_overlap, tick)
+        pm1 = _run_untiled(runtime, base, seed, vae_tile_size, vae_tile_overlap, tick,
+                           amp_dtype=amp_dtype)
         base_cpu = base.cpu()
-        out01 = _blend(base_cpu, align_color(((pm1.clamp(-1.0, 1.0) + 1.0) / 2.0).cpu(),
-                                             base_cpu, color_alignment))
+        return _blend(base_cpu, align_color(((pm1.clamp(-1.0, 1.0) + 1.0) / 2.0).cpu(),
+                                            base_cpu, color_alignment))
+
+    out01 = _infer()
+    # SageAttention 是低精度注意力，只能在最后按输出兜底：含 NaN/Inf 时禁用 sage 并用 SDPA 重跑
+    if attention == "auto" and sage_calls() > 0 and not bool(torch.isfinite(out01).all()):
+        mark_sage_broken("输出含 NaN/Inf")
+        set_attention_mode("sdpa")
+        out01 = _infer()
+    # bf16 VAE autocast 在部分显卡/尺寸上可能溢出：输出非有限时回退 fp32 编码重跑一次
+    if amp_dtype is not None and not bool(torch.isfinite(out01).all()):
+        logging.warning("[QG-VOSR2] vae_encode_amp=bf16 输出含 NaN/Inf，回退 fp32 编码重跑。")
+        amp_dtype = None
+        out01 = _infer()
+    if not bool(torch.isfinite(out01).all()):
+        logging.warning("QG-VOSR2: 重跑后输出仍含 NaN/Inf，请检查输入或改用其它 dtype/参数。")
 
     return out01.movedim(1, -1).contiguous()
 
@@ -483,5 +671,5 @@ __all__ = [
     "run_upscale", "check_settings", "count_dit_tiles", "align_color", "gaussian_blur",
     "adain_color", "wavelet_color", "tile_positions", "smooth_window", "dit_tile_shape",
     "vae_tile_shape", "encode_latent", "decode_latent", "seeded_noise", "pad_to_multiple",
-    "pad_to_square",
+    "pad_to_square", "VAE_ENCODE_AMPS", "COMPILE_MODES", "resolve_encode_amp",
 ]

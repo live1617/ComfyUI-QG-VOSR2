@@ -10,7 +10,7 @@
 
 A standalone ComfyUI custom node pack (QG series, packaged and versioned separately from ComfyUI-QG-tools / ComfyUI-QG-VideoTools) that upscales an image or a batch with **VOSR 2.0**, a one-step 1.4B generative super-resolution model (LightningDiT + Qwen-Image 2D VAE + DINOv2-L conditioning).
 
-- **Version**: v0.2.0 (V3 API, `comfy_entrypoint`)
+- **Version**: v0.2.1 (V3 API, `comfy_entrypoint`)
 - **Nodes**: 2 (VOSR2 Model Loader / VOSR2 Upscale)
 - **Category**: `QG-VOSR2`
 - **Dependencies**: none beyond what ComfyUI ships (torch, safetensors, folder_paths, comfy_api)
@@ -42,20 +42,26 @@ Bicubic pre-resize to the exact target size → VAE encode → DINOv2-L conditio
 | `color_alignment` | `wavelet` | `wavelet` / `adain` / `none` | Color fix against the bicubic target |
 | `tile_size` | `512` | 0–4096, step 64 | DiT pixel tile; `0` disables |
 | `tile_overlap` | `64` | 0–512, step 8 | DiT tile overlap |
-| `vae_tile_size` | `1024` | 0–8192, step 64 | VAE pixel tile; `0` disables |
+| `vae_tile_size` | `512` | 0–8192, step 64 | VAE pixel tile; `0` disables (full-image encode/decode, VRAM and time grow with the square of the size) |
 | `vae_tile_overlap` | `128` | 0–512, step 8 | VAE tile overlap |
-| `tile_batch` | `1` | 1–8 | DiT tile batch size: `1` = one tile at a time (bit-exact with earlier versions); `>1` packs neighbouring tiles into one DiT batch, faster but uses more VRAM and differs numerically by a tiny amount |
+| `tile_batch` | `1` | 1–8 | Tile batch size (applies to both DiT and DINOv2 tiles): `1` = one tile at a time (bit-exact with earlier versions); `>1` packs neighbouring tiles into one batch, faster but uses more VRAM and differs numerically by a tiny amount; falls back to per-tile automatically on OOM |
 | `strength` | `1.0` | 0–1 | Strength: `1` full VOSR2; `0` plain bicubic baseline (no model run); in between blends `base + strength × (sr − base)` |
-| `attention` | `auto` | `auto` / `sdpa` | Attention backend: `auto` uses SageAttention when the GPU supports it (Ampere or newer, fp16/bf16) and ComfyUI reports it available, otherwise falls back to SDPA; `sdpa` always uses PyTorch SDPA (closest to the reference numerically) |
+| `attention` | `sdpa` | `sdpa` / `auto` | Attention backend: `sdpa` (default) always uses PyTorch SDPA (closest to the reference numerically); `auto` only tries SageAttention when ComfyUI is started with `--use-sage-attention`, the GPU is Ampere or newer and the dtype is fp16/bf16, falling back to SDPA on call failure or on NaN/Inf in the output |
+| `vae_encode_amp` | `fp32` | `fp32` / `bf16` | VAE encode precision: `fp32` (default, matches the reference); `bf16` uses autocast encoding (weights stay fp32), faster and leaner on Ampere+ GPUs, less beneficial and possibly higher peak VRAM on older cards; falls back to fp32 on non-finite output (fp16 produced NaN at 512px+ in testing and is not offered) |
+| `torch_compile` | `off` | `off` / `dit` / `vision` / `all` | Experimental `torch.compile` switch (off by default); first compilation takes minutes and every new tile shape recompiles; compilation or runtime failures fall back automatically |
 
-VOSR 2.0 is natively trained up to 512 px: keep `tile_size=512` for larger outputs, and `vae_tile_size=1024` well past ~1024 px to bound decode VRAM. DiT and VAE tiling are independent; images that fit in a single latent tile automatically take the untiled path. In batched mode the bicubic baseline and the model run item by item (only one item's large image is resident on the GPU at a time); the batch size only controls how many outputs are produced and the `seed + i` sequence.
+VOSR 2.0 is natively trained up to 512 px: keep `tile_size=512` for larger outputs. VAE tiling defaults to `vae_tile_size=512`: measured on a 4GB GTX 1650, a 1024×1024 output needs ≈2.6GB peak and ≈44s for full-image VAE versus ≈0.6GB and ≈15s with 512 tiles; raise `vae_tile_size` or set it to `0` if you prefer whole-image encode/decode. DiT and VAE tiling are independent; images that fit in a single latent tile automatically take the untiled path. Batched runs execute in phases (all VAE encodes → all DINOv2 conditionings → all DiT passes → all VAE decodes), so the number of model swaps on the GPU does not grow with batch size; baselines, latents and conditions are staged on CPU so a whole batch of large images is never resident on the GPU at once.
 
 ### Performance notes
 
-- `tile_batch` applies to DiT tiles only; DINOv2 conditioning is still computed per tile. Keep it at `1` when VRAM is tight.
-- Position tables (DiT RoPE tables, DINOv2 pos_embed interpolation) are cached for the duration of the process instead of being recomputed for every tile.
-- With `attention=auto`, SageAttention uses low-precision attention; its output differs from `sdpa` by a tiny amount (not bit-exact). Pick `sdpa` when you need strict agreement with the reference implementation.
+- `tile_batch` applies to both DiT tiles and DINOv2 tiles (adjacent tiles of one image are fed together); it falls back to per-tile automatically on OOM. Keep it at `1` when VRAM is tight.
+- Position tables (DiT RoPE tables, DINOv2 pos_embed interpolation) are cached for the duration of the process (up to 2 entries each) instead of being recomputed for every tile.
+- With `attention=auto`, SageAttention uses low-precision attention; its output differs from `sdpa` by a tiny amount (not bit-exact). `auto` only engages when ComfyUI is started with `--use-sage-attention`; a failed call or NaN/Inf output disables it permanently and reruns with SDPA.
 - `strength=0` does not load any model; blending is applied after `align_color`.
+- The loader caches the 2 most recent runtimes (model bundle + dtype); NaN/Inf in the input image raises an error instead of silently producing a broken result.
+- `vae_encode_amp=bf16` affects VAE encoding only (decoding, DiT and DINOv2 keep their own dtypes); measured latent relative RMSE ≈0.22% on GTX 1650 with finite output. Keep the default `fp32` for strict agreement with the reference.
+- `torch_compile` is experimental: on this Windows / GTX 1650 (sm75) host a tiny model took ≈153s for the first compilation, so the real 1.4B DiT takes considerably longer and every new tile shape triggers recompilation. Compilation or first-forward failures fall back to the original module; the default path is untouched.
+- **Adaptive VRAM advice**: at run time the plugin reads `torch.cuda.mem_get_info()` and logs recommendations (e.g. `tile_batch=1`, `vae_tile_size=512`, manual fp16/bf16) on low-VRAM GPUs or when settings are clearly mismatched. Your parameters are **never** rewritten; set `QG_VOSR2_NO_VRAM_ADVICE=1` to silence these logs.
 
 ### Known limitations
 
@@ -81,12 +87,14 @@ No weights are downloaded automatically. Expected layout (≈7 GB):
 ```text
 <models>/vosr2/VOSR2/
 ├── args.json
-├── checkpoints/ema_model.safetensors
+├── checkpoints/ema_model.safetensors          # LightningDiT 1.4B (model.safetensors is also accepted)
 ├── Qwen-Image-vae-2d/{config.json, diffusion_pytorch_model.safetensors}
 └── dinov2_vitl14.safetensors
 ```
 
 `<models>` is searched via the `vosr2` folder registered in `folder_paths` (default `<ComfyUI>/models/vosr2`, configurable in `extra_model_paths.yaml`), plus the `vosr2` sibling of any `diffusion_models` / `vae` / `checkpoints` / `clip_vision` model directory (so a central `D:/comfyui/models/vosr2/` is picked up automatically).
+
+> The bundle dropdown is enumerated when the node is defined (ComfyUI caches node info); after adding or renaming a bundle folder at runtime, refresh the page or restart ComfyUI for it to appear.
 
 Files come from the `CSWRY/VOSR` Hugging Face repo: `VOSR2/args.json`, `VOSR2/checkpoints/ema_model.safetensors`, `Qwen-Image-vae-2d/*`, and `torch_cache/checkpoints/dinov2_vitl14_pretrain.pth` converted once to `dinov2_vitl14.safetensors`:
 
@@ -109,12 +117,12 @@ The `vosr2/VOSR2/` folder inside already matches the layout above (5 files, ≈6
 This is an independent, self-written implementation; node behavior follows the VOSR 2.0 inference contract. Literal overlap with the reference `ComfyUI-VOSR2` package is limited to standard import lines and conventional idioms dictated by weight key names (per-file comparison: longest identical run is 4 lines and is an import statement; token similarity 0.14-0.62, the higher end being the DINOv2 / VAE modules whose skeleton mirrors the official checkpoint keys). Engineering differences:
 
 - No automatic network download; missing files fail with a clear checklist.
-- Safer defaults (tiling enabled at 512 / 1024, with automatic fallback to untiled for small images).
+- Safer defaults (`tile_size=512`, `vae_tile_size=512`, `attention=sdpa`, automatic untiled fallback for small images).
 - Node ids `QG_VOSR2Loader` / `QG_VOSR2Upscale`, custom type `QG_VOSR2_MODEL`, category `QG-VOSR2`, bundled Chinese locale.
-- Progress bar on both paths, interrupt checks inside tile loops, runtime cache in the loader.
-- Extra options: `strength` residual blend against the bicubic baseline, `tile_batch` DiT tile batching, `attention=auto` (SageAttention when supported, SDPA fallback), and cached position tables.
+- Progress bar on both paths, interrupt checks inside tile loops, 2-slot LRU runtime cache in the loader; the DiT weights accept both `ema_model.safetensors` and `model.safetensors`.
+- Extra options: `strength` residual blend against the bicubic baseline, `tile_batch` tile batching (DiT + DINOv2, OOM fallback), `attention=auto` (SageAttention only under `--use-sage-attention`, fallback to SDPA on failure or NaN/Inf), `vae_encode_amp=bf16`, experimental `torch_compile`, read-only adaptive VRAM advice, and cached position tables.
 
-Real-weight verification against the reference implementation (same weights, input, seed and settings) shows max absolute error around 1e-6 in fp16 for both untiled and tiled paths. That comparison uses `tile_batch=1` and `attention=sdpa`; `attention=auto` enables low-precision SageAttention where supported (larger numerical difference), and `tile_batch>1` introduces batch-level numerical differences of roughly 1e-4 mean absolute error.
+Real-weight verification against the reference implementation (same weights, input, seed and settings) shows max absolute error around 1e-6 in fp16 for both untiled and tiled paths. That comparison uses `tile_batch=1`, `attention=sdpa`, `vae_encode_amp=fp32` and `torch_compile=off` (the defaults); `attention=auto` with `--use-sage-attention` on a supported GPU enables low-precision SageAttention (larger numerical difference), `tile_batch>1` introduces batch-level numerical differences of roughly 1e-4 mean absolute error, and `vae_encode_amp=bf16` introduces roughly 0.22% relative VAE latent error.
 
 ---
 

@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-qg-vosr2"
 description = "QG ComfyUI nodes for VOSR 2.0 one-step image super-resolution (LightningDiT + Qwen-Image 2D VAE + DINOv2-L): model loader and tiled upscale."
-version = "0.2.0"
+version = "0.2.1"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 readme = "README.md"

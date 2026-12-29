@@ -19,7 +19,7 @@ class QGVosr2Upscale(io.ComfyNode):
         "VOSR 2.0 一步超分：先把输入双三次放大到目标尺寸，再经 VAE 编码 / DINOv2 条件 / "
         "一步流匹配 / VAE 解码，最后按 wavelet、adain 或 none 与双三次基准做校色。"
         "strength < 1 时把结果与双三次基准做残差混合（0 = 纯双三次）。"
-        "输出超过 512px 建议 tile_size=512；超过约 1024px 再设 vae_tile_size=1024。"
+        "输出超过 512px 建议保持 tile_size=512；VAE 分块默认 512（显存紧的显卡上更快也更省）。"
     )
     SEARCH_ALIASES = [
         "vosr", "vosr2", "vosr 2.0", "vosr upscale", "super resolution", "image upscale",
@@ -55,20 +55,31 @@ class QGVosr2Upscale(io.ComfyNode):
                     "tile_overlap", default=64, min=0, max=512, step=8,
                     tooltip="DiT 分块重叠（像素），须小于 tile_size。"),
                 io.Int.Input(
-                    "vae_tile_size", default=1024, min=0, max=8192, step=64,
-                    tooltip="VAE 分块边长（像素，建议 1024）；0 关闭分块，整图一次编解码。"),
+                    "vae_tile_size", default=512, min=0, max=8192, step=64,
+                    tooltip="VAE 分块边长（像素，默认 512）；0 关闭分块、整图一次编解码（显存与耗时随尺寸平方增长）。"),
                 io.Int.Input(
                     "vae_tile_overlap", default=128, min=0, max=512, step=8,
                     tooltip="VAE 分块重叠（像素），须小于 vae_tile_size。"),
                 io.Int.Input(
                     "tile_batch", default=1, min=1, max=8, step=1,
-                    tooltip="DiT 瓦片批处理数（1–8）：1 = 逐片推理（与旧版逐位一致）；>1 把相邻瓦片拼批送入 DiT 更快，但更耗显存，且与逐片有极小数值差异。"),
+                    tooltip="瓦片批处理数（1–8，同时作用于 DiT 与 DINOv2 瓦片）：1 = 逐片推理（与旧版逐位一致）；"
+                            "大于 1 时把相邻瓦片拼批送入，更快但更耗显存，且与逐片有极小数值差异；显存不足时自动回退逐片。"),
                 io.Float.Input(
                     "strength", default=1.0, min=0.0, max=1.0, step=0.01,
                     tooltip="强度（0–1）：1 = 完整 VOSR2；0 = 纯双三次基准（不跑模型）；中间值按 base + strength × (sr − base) 与双三次基准混合。"),
                 io.Combo.Input(
-                    "attention", options=list(attn.ATTENTION_MODES), default="auto",
-                    tooltip="注意力后端：auto = 显卡支持（Ampere 及以上、fp16/bf16）且 SageAttention 可用时启用，否则回退 SDPA；sdpa = 始终 PyTorch SDPA（数值与参考实现更接近）。"),
+                    "attention", options=list(attn.ATTENTION_MODES), default="sdpa",
+                    tooltip="注意力后端：sdpa（默认）= 始终 PyTorch SDPA，数值与参考实现最接近；"
+                            "auto = 仅当 ComfyUI 以 --use-sage-attention 启动、显卡为 Ampere 及以上且为 fp16/bf16 时启用 SageAttention，"
+                            "调用失败或输出异常时自动回退 SDPA。"),
+                io.Combo.Input(
+                    "vae_encode_amp", options=list(pipe.VAE_ENCODE_AMPS), default="fp32",
+                    tooltip="VAE 编码精度：fp32（默认，与参考实现一致）；bf16 = 编码用 bf16 autocast（权重仍 fp32），"
+                            "Ampere 及以上显卡更快更省显存，老卡可能不明显；输出异常时自动回退 fp32。（fp16 实测会出 NaN，不提供）"),
+                io.Combo.Input(
+                    "torch_compile", options=list(pipe.COMPILE_MODES), default="off",
+                    tooltip="实验性 torch.compile：off（默认）/ dit / vision / all。"
+                            "首次编译需数分钟且每个新瓦片形状会重编译，失败自动回退；仅建议折腾性能的显卡尝试。"),
             ],
             outputs=[
                 io.Image.Output("image", tooltip="放大并校色后的图像批次。"),
@@ -77,8 +88,9 @@ class QGVosr2Upscale(io.ComfyNode):
 
     @classmethod
     def validate_inputs(cls, image=None, upscale=4, seed=42, color_alignment="wavelet",
-                        tile_size=512, tile_overlap=64, vae_tile_size=1024, vae_tile_overlap=128,
-                        tile_batch=1, strength=1.0, attention="auto", **_kwargs):
+                        tile_size=512, tile_overlap=64, vae_tile_size=512, vae_tile_overlap=128,
+                        tile_batch=1, strength=1.0, attention="sdpa",
+                        vae_encode_amp="fp32", torch_compile="off", **_kwargs):
         # 注意：声明 **_kwargs 后 ComfyUI 不再对输入做内置的 min/max/combo 检查，
         # 因此这里必须把 schema 里的范围限制完整重做一遍。
         try:
@@ -120,18 +132,24 @@ class QGVosr2Upscale(io.ComfyNode):
             return "QG-VOSR2: strength 必须在 0.0–1.0 之间，收到 %r。" % (strength,)
         if attention not in attn.ATTENTION_MODES:
             return "QG-VOSR2: attention 只能是 %s。" % " / ".join(attn.ATTENTION_MODES)
+        if vae_encode_amp not in pipe.VAE_ENCODE_AMPS:
+            return "QG-VOSR2: vae_encode_amp 只能是 %s。" % " / ".join(pipe.VAE_ENCODE_AMPS)
+        if torch_compile not in pipe.COMPILE_MODES:
+            return "QG-VOSR2: torch_compile 只能是 %s。" % " / ".join(pipe.COMPILE_MODES)
         return True
 
     @classmethod
     def execute(cls, model, image, upscale=4, seed=42, color_alignment="wavelet",
-                tile_size=512, tile_overlap=64, vae_tile_size=1024, vae_tile_overlap=128,
-                tile_batch=1, strength=1.0, attention="auto"):
+                tile_size=512, tile_overlap=64, vae_tile_size=512, vae_tile_overlap=128,
+                tile_batch=1, strength=1.0, attention="sdpa",
+                vae_encode_amp="fp32", torch_compile="off"):
         result = pipe.run_upscale(
             model, image,
             upscale=int(upscale), seed=int(seed), color_alignment=str(color_alignment),
             tile_size=int(tile_size), tile_overlap=int(tile_overlap),
             vae_tile_size=int(vae_tile_size), vae_tile_overlap=int(vae_tile_overlap),
             tile_batch=int(tile_batch), strength=float(strength), attention=str(attention),
+            vae_encode_amp=str(vae_encode_amp), torch_compile=str(torch_compile),
         )
         return io.NodeOutput(result)
 

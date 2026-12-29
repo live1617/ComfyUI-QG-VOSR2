@@ -83,12 +83,17 @@ class VisionRoPE(nn.Module):
         cos, sin = rope_table(self.ref_side, self.half_dim, self.ref_side)
         self.register_buffer("freqs_cos", cos)
         self.register_buffer("freqs_sin", sin)
-        # (side, device, dtype) -> (cos, sin)：同一网格/设备/精度只生成（或转换）一次
+        # (side, device, dtype) -> (cos, sin)：同一网格/设备/精度只生成（或转换）一次。
+        # 只保留最近 2 条，避免长期持有过多设备张量。
         self._table_cache = {}
 
     def load_state_dict(self, *args, **kwargs):
         self._table_cache.clear()
         return super().load_state_dict(*args, **kwargs)
+
+    def clear_location_cache(self) -> None:
+        """清空动态位置表缓存（运行时释放 / offload 时调用）。"""
+        self._table_cache.clear()
 
     def table(self, side: int, device=None, dtype=torch.float32) -> tuple:
         key = (int(side), torch.device(device) if device is not None else None, dtype)
@@ -100,7 +105,7 @@ class VisionRoPE(nn.Module):
             sin = self.freqs_sin.to(device=device, dtype=dtype)
         else:
             cos, sin = rope_table(side, self.half_dim, self.ref_side, device=device, dtype=dtype)
-        if len(self._table_cache) >= 16:
+        if len(self._table_cache) >= 2:
             self._table_cache.clear()
         self._table_cache[key] = (cos, sin)
         return cos, sin

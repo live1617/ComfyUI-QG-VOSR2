@@ -97,12 +97,17 @@ class QGDinoViT(nn.Module):
         self.blocks = nn.ModuleList(
             [_VitBlock(dim, heads, int(dim * mlp_ratio)) for _ in range(depth)])
         self.norm = nn.LayerNorm(dim, eps=1e-6)
-        # (grid_h, grid_w, dtype, device) -> 插值后的位置表；权重加载后位置表不再变化
+        # (grid_h, grid_w, dtype, device) -> 插值后的位置表；权重加载后位置表不再变化。
+        # 只保留最近 2 条：缓存持有设备张量，条数过多会在模型 offload 后白占显存。
         self._pos_cache = {}
 
     def load_state_dict(self, *args, **kwargs):
         self._pos_cache.clear()
         return super().load_state_dict(*args, **kwargs)
+
+    def clear_location_cache(self) -> None:
+        """清空位置表缓存（运行时释放 / offload 时调用）。"""
+        self._pos_cache.clear()
 
     def _position(self, grid_h: int, grid_w: int) -> torch.Tensor:
         """按当前 patch 网格（双三次）插值位置表，返回 (1, 1+gh*gw, dim)。"""
@@ -125,7 +130,7 @@ class QGDinoViT(nn.Module):
             resized = F.interpolate(patch_pe, size=(grid_h, grid_w), mode="bicubic")
         flat = resized.permute(0, 2, 3, 1).reshape(1, count, self.dim)
         out = torch.cat((cls_pe, flat), dim=1).to(pe.dtype)
-        if len(self._pos_cache) >= 16:
+        if len(self._pos_cache) >= 2:
             self._pos_cache.clear()
         self._pos_cache[key] = out
         return out

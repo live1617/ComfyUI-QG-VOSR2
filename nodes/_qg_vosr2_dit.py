@@ -235,6 +235,11 @@ class Vosr2DiT(nn.Module):
         self.layer_norm = nn.LayerNorm(cfg.enc_dim)
         self.mlp_ca = _MLP(cfg.enc_dim, cfg.hidden * cfg.enc_ratio, cfg.hidden)
 
+    def clear_location_cache(self) -> None:
+        """清空位置编码缓存（运行时释放 / offload 时调用）。"""
+        if self.feat_rope is not None:
+            self.feat_rope.clear_location_cache()
+
     def _unpatchify(self, x: torch.Tensor, grid: int) -> torch.Tensor:
         c = self.cfg.out_ch
         p = self.patch
