@@ -563,7 +563,11 @@ def run_upscale(runtime, image: torch.Tensor, upscale: int = 4, seed: int = 42,
                 tile_batch: int = 1, strength: float = 1.0,
                 attention: str = "sdpa", vae_encode_amp: str = "fp32",
                 torch_compile: str = "off") -> torch.Tensor:
-    """VOSR2 一步超分入口：image (B, H, W, 3) [0,1] → (B, H*k, W*k, 3) [0,1]。
+    """VOSR2 一步超分入口：image (B, H, W, C) [0,1] → (B, H*k, W*k, 3 或 4) [0,1]。
+
+    输入通道在入口归一化：C >= 3 取前 3 通道给模型；C < 3 取第一通道复制补齐（灰度）。
+    C >= 4 时保留第 4 通道作为 alpha：RGB 走模型，alpha 单独双三次放大后拼回第 4 通道，
+    输出 4 通道；否则输出 3 通道 RGB。
 
     strength: 1.0 为完整 VOSR2；0.0 为纯双三次基准（不跑模型）；之间为与双三次基准的
     残差混合（对校色后的输出做 ``base + strength * (sr - base)``）。
@@ -580,13 +584,21 @@ def run_upscale(runtime, image: torch.Tensor, upscale: int = 4, seed: int = 42,
         raise ValueError("QG-VOSR2: 需要 IMAGE 输入")
     if image.ndim != 4:
         raise ValueError("QG-VOSR2: IMAGE 应为 4 维 (B, H, W, C)，收到 %r" % (tuple(image.shape),))
-    if image.shape[-1] != 3:
-        raise ValueError("QG-VOSR2: 只支持 3 通道 RGB，收到 %d 通道" % image.shape[-1])
+    channels = int(image.shape[-1])
+    if channels < 1:
+        raise ValueError("QG-VOSR2: IMAGE 没有通道，形状 %r" % (tuple(image.shape),))
+    if not bool(torch.isfinite(image).all()):
+        raise ValueError("QG-VOSR2: IMAGE 输入包含 NaN 或 Inf")
+    # 通道归一化：>=3 通道取前 3 给模型，1/2 通道用首通道复制补齐；第 4 通道作为 alpha 单独保留
+    alpha = None
+    if channels >= 4:
+        alpha = image[..., 3:4].contiguous()
+        image = image[..., :3].contiguous()
+    elif channels < 3:
+        image = image[..., :1].expand(*image.shape[:-1], 3).contiguous()
     b, h0, w0, _ = image.shape
     if b < 1 or h0 < 1 or w0 < 1:
         raise ValueError("QG-VOSR2: IMAGE 尺寸非法: %r" % (tuple(image.shape),))
-    if not bool(torch.isfinite(image).all()):
-        raise ValueError("QG-VOSR2: IMAGE 输入包含 NaN 或 Inf")
 
     device = runtime.load_device
     target = (h0 * upscale, w0 * upscale)
@@ -596,10 +608,17 @@ def run_upscale(runtime, image: torch.Tensor, upscale: int = 4, seed: int = 42,
     def _bicubic(src_item: torch.Tensor) -> torch.Tensor:
         return F.interpolate(src_item, size=target, mode="bicubic").clamp(0.0, 1.0)
 
+    def _finish(rgb01: torch.Tensor) -> torch.Tensor:
+        """(B, H*k, W*k, 3) 结果拼上双三次放大的 alpha（若有）→ 4 通道；无 alpha 原样返回。"""
+        if alpha is None:
+            return rgb01
+        a = _bicubic(alpha.detach().float().movedim(-1, 1).to(device))
+        return torch.cat([rgb01, a.cpu().movedim(1, -1)], dim=-1).contiguous()
+
     if strength <= 0.0:
         # 纯双三次基准：不加载模型、不跑推理
         base = _bicubic(image.detach().float().movedim(-1, 1).to(device))
-        return base.cpu().movedim(1, -1).contiguous()
+        return _finish(base.cpu().movedim(1, -1).contiguous())
     set_attention_mode(attention)
     amp_dtype = resolve_encode_amp(vae_encode_amp)
     if torch_compile != "off" and hasattr(runtime, "enable_compile"):
@@ -664,7 +683,7 @@ def run_upscale(runtime, image: torch.Tensor, upscale: int = 4, seed: int = 42,
     if not bool(torch.isfinite(out01).all()):
         logging.warning("QG-VOSR2: 重跑后输出仍含 NaN/Inf，请检查输入或改用其它 dtype/参数。")
 
-    return out01.movedim(1, -1).contiguous()
+    return _finish(out01.movedim(1, -1).contiguous())
 
 
 __all__ = [

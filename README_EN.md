@@ -10,7 +10,7 @@
 
 A standalone ComfyUI custom node pack (QG series, packaged and versioned separately from ComfyUI-QG-tools / ComfyUI-QG-VideoTools) that upscales an image or a batch with **VOSR 2.0**, a one-step 1.4B generative super-resolution model (LightningDiT + Qwen-Image 2D VAE + DINOv2-L conditioning).
 
-- **Version**: v0.2.1 (V3 API, `comfy_entrypoint`)
+- **Version**: v0.2.2 (V3 API, `comfy_entrypoint`)
 - **Nodes**: 2 (VOSR2 Model Loader / VOSR2 Upscale)
 - **Category**: `QG-VOSR2`
 - **Dependencies**: none beyond what ComfyUI ships (torch, safetensors, folder_paths, comfy_api)
@@ -36,7 +36,7 @@ Bicubic pre-resize to the exact target size → VAE encode → DINOv2-L conditio
 | Input | Default | Range | Notes |
 |---|---:|---|---|
 | `model` | — | `QG_VOSR2_MODEL` | From the loader |
-| `image` | — | `IMAGE` | RGB image batch |
+| `image` | — | `IMAGE` | Image batch (3-channel RGB; 1–2 channels are expanded from the first channel; with 4 channels the 4th is kept as alpha, bicubic-upscaled separately, and output is 4-channel; 3-channel input gives 3-channel output) |
 | `upscale` | `4` | 1–16 | Exact multiplier |
 | `seed` | `42` | ≥0 | Latent noise seed (fixed) |
 | `color_alignment` | `wavelet` | `wavelet` / `adain` / `none` | Color fix against the bicubic target |

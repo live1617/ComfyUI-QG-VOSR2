@@ -11,7 +11,7 @@
 > 一个独立的 ComfyUI 自定义节点包（QG 系列，与 ComfyUI-QG-tools / ComfyUI-QG-VideoTools 分开打包、分别发版）：
 > 用 **VOSR 2.0**（一步 1.4B 参数的生成式超分模型：LightningDiT + Qwen-Image 2D VAE + DINOv2-L 条件）把一张图或一批图精确放大。
 
-- **当前版本**：v0.2.1（V3 API，入口 `comfy_entrypoint`）
+- **当前版本**：v0.2.2（V3 API，入口 `comfy_entrypoint`）
 - **节点**：2 个（VOSR2 模型加载 / VOSR2 超分放大）
 - **分类**：`QG-VOSR2`
 - **依赖**：无额外 pip 包（只用 ComfyUI 自带的 torch / safetensors / folder_paths / comfy_api）
@@ -40,7 +40,7 @@
 | 输入 | 默认 | 范围 | 说明 |
 |---|---:|---|---|
 | `model` | — | `QG_VOSR2_MODEL` | 来自模型加载节点 |
-| `image` | — | `IMAGE` | RGB 图像批次 |
+| `image` | — | `IMAGE` | 图像批次（3 通道 RGB；1/2 通道按首通道补齐为 RGB；4 通道时第 4 通道作为 alpha 单独双三次放大并保留，输出 4 通道，3 通道输入输出 3 通道） |
 | `upscale` | `4` | 1–16 | 精确倍率；输出尺寸 = 输入 × 倍率 |
 | `seed` | `42` | ≥0 | latent 噪声种子，固定不随机递增 |
 | `color_alignment` | `wavelet` | `wavelet` / `adain` / `none` | 与双三次基准校色：wavelet 替换低频颜色、保留生成高频；adain 对齐均值方差；none 不校色 |

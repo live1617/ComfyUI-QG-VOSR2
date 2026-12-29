@@ -37,7 +37,7 @@ class QGVosr2Upscale(io.ComfyNode):
             inputs=[
                 io.Custom("QG_VOSR2_MODEL").Input(
                     "model", tooltip="来自 VOSR2 Model Loader 的模型对象。"),
-                io.Image.Input("image", tooltip="待放大的图像批次（RGB）。"),
+                io.Image.Input("image", tooltip="待放大的图像批次；1/2 通道按首通道补齐为 RGB；4 通道时第 4 通道作为 alpha 单独双三次放大并保留，输出 4 通道（3 通道输入输出 3 通道）。"),
                 io.Int.Input(
                     "upscale", default=4, min=1, max=16, step=1,
                     tooltip="输出倍率（1–16，精确尺寸 = 输入 × 倍率）。超过 4 倍时效果视原图而定。"),
