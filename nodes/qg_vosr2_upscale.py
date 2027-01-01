@@ -20,6 +20,7 @@ class QGVosr2Upscale(io.ComfyNode):
         "一步流匹配 / VAE 解码，最后按 wavelet、adain 或 none 与双三次基准做校色。"
         "strength < 1 时把结果与双三次基准做残差混合（0 = 纯双三次）。"
         "输出超过 512px 建议保持 tile_size=512；VAE 分块默认 512（显存紧的显卡上更快也更省）。"
+        "VAE 编码 / 解码可分别选 bf16 autocast 加速（默认 fp32，异常时自动回退）。"
     )
     SEARCH_ALIASES = [
         "vosr", "vosr2", "vosr 2.0", "vosr upscale", "super resolution", "image upscale",
@@ -75,11 +76,17 @@ class QGVosr2Upscale(io.ComfyNode):
                 io.Combo.Input(
                     "vae_encode_amp", options=list(pipe.VAE_ENCODE_AMPS), default="fp32",
                     tooltip="VAE 编码精度：fp32（默认，与参考实现一致）；bf16 = 编码用 bf16 autocast（权重仍 fp32），"
-                            "Ampere 及以上显卡更快更省显存，老卡可能不明显；输出异常时自动回退 fp32。（fp16 实测会出 NaN，不提供）"),
+                            "在原生支持 bf16 的显卡（Ampere 及以上）上通常更快，但额外转换缓冲可能让显存峰值略升；"
+                            "输出异常时自动回退 fp32。（fp16 实测会出 NaN，不提供）"),
                 io.Combo.Input(
                     "torch_compile", options=list(pipe.COMPILE_MODES), default="off",
                     tooltip="实验性 torch.compile：off（默认）/ dit / vision / all。"
                             "首次编译需数分钟且每个新瓦片形状会重编译，失败自动回退；仅建议折腾性能的显卡尝试。"),
+                io.Combo.Input(
+                    "vae_decode_amp", options=list(pipe.VAE_DECODE_AMPS), default="fp32",
+                    tooltip="VAE 解码精度：fp32（默认，与参考实现一致）；bf16 = 解码用 bf16 autocast（权重仍 fp32），"
+                            "在原生支持 bf16 的显卡（Ampere 及以上）上通常更快，显存峰值可能略升；"
+                            "输出异常时自动回退 fp32（先回退解码，保留编码的 bf16 加速）。"),
             ],
             outputs=[
                 io.Image.Output("image", tooltip="放大并校色后的图像批次。"),
@@ -90,7 +97,8 @@ class QGVosr2Upscale(io.ComfyNode):
     def validate_inputs(cls, image=None, upscale=4, seed=42, color_alignment="wavelet",
                         tile_size=512, tile_overlap=64, vae_tile_size=512, vae_tile_overlap=128,
                         tile_batch=1, strength=1.0, attention="sdpa",
-                        vae_encode_amp="fp32", torch_compile="off", **_kwargs):
+                        vae_encode_amp="fp32", torch_compile="off",
+                        vae_decode_amp="fp32", **_kwargs):
         # 注意：声明 **_kwargs 后 ComfyUI 不再对输入做内置的 min/max/combo 检查，
         # 因此这里必须把 schema 里的范围限制完整重做一遍。
         try:
@@ -134,6 +142,8 @@ class QGVosr2Upscale(io.ComfyNode):
             return "QG-VOSR2: attention 只能是 %s。" % " / ".join(attn.ATTENTION_MODES)
         if vae_encode_amp not in pipe.VAE_ENCODE_AMPS:
             return "QG-VOSR2: vae_encode_amp 只能是 %s。" % " / ".join(pipe.VAE_ENCODE_AMPS)
+        if vae_decode_amp not in pipe.VAE_DECODE_AMPS:
+            return "QG-VOSR2: vae_decode_amp 只能是 %s。" % " / ".join(pipe.VAE_DECODE_AMPS)
         if torch_compile not in pipe.COMPILE_MODES:
             return "QG-VOSR2: torch_compile 只能是 %s。" % " / ".join(pipe.COMPILE_MODES)
         return True
@@ -142,7 +152,7 @@ class QGVosr2Upscale(io.ComfyNode):
     def execute(cls, model, image, upscale=4, seed=42, color_alignment="wavelet",
                 tile_size=512, tile_overlap=64, vae_tile_size=512, vae_tile_overlap=128,
                 tile_batch=1, strength=1.0, attention="sdpa",
-                vae_encode_amp="fp32", torch_compile="off"):
+                vae_encode_amp="fp32", torch_compile="off", vae_decode_amp="fp32"):
         result = pipe.run_upscale(
             model, image,
             upscale=int(upscale), seed=int(seed), color_alignment=str(color_alignment),
@@ -150,6 +160,7 @@ class QGVosr2Upscale(io.ComfyNode):
             vae_tile_size=int(vae_tile_size), vae_tile_overlap=int(vae_tile_overlap),
             tile_batch=int(tile_batch), strength=float(strength), attention=str(attention),
             vae_encode_amp=str(vae_encode_amp), torch_compile=str(torch_compile),
+            vae_decode_amp=str(vae_decode_amp),
         )
         return io.NodeOutput(result)
 

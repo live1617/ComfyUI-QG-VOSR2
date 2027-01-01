@@ -73,11 +73,15 @@
       },
       "vae_encode_amp": {
         "name": "VAE 编码精度",
-        "tooltip": "VAE 编码精度：fp32（默认，与参考实现一致）；bf16 = 用 bf16 autocast 编码（权重仍 fp32），Ampere 及以上显卡更快更省显存，老卡可能不明显；输出异常时自动回退 fp32。fp16 实测会出 NaN，不提供。"
+        "tooltip": "VAE 编码精度：fp32（默认，与参考实现一致）；bf16 = 用 bf16 autocast 编码（权重仍 fp32），在原生支持 bf16 的显卡（Ampere 及以上）上通常更快，但额外转换缓冲可能让显存峰值略升；输出异常时自动回退 fp32。fp16 实测会出 NaN，不提供。"
       },
       "torch_compile": {
         "name": "编译加速(实验)",
         "tooltip": "实验性 torch.compile：off（默认）/ dit / vision / all。首次编译需数分钟，且每个新瓦片形状会重编译；编译或运行失败自动回退原模块。"
+      },
+      "vae_decode_amp": {
+        "name": "VAE 解码精度",
+        "tooltip": "VAE 解码精度：fp32（默认，与参考实现一致）；bf16 = 用 bf16 autocast 解码（权重仍 fp32），在原生支持 bf16 的显卡（Ampere 及以上）上通常更快，显存峰值可能略升；输出异常时自动回退 fp32（先回退解码，保留编码的 bf16 加速）。"
       }
     },
     "outputs": {

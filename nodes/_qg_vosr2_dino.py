@@ -9,6 +9,7 @@ patch_embed.proj / cls_token / pos_embed / mask_token / blocks.N.{norm1, attn.qk
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 
 import torch
@@ -98,8 +99,8 @@ class QGDinoViT(nn.Module):
             [_VitBlock(dim, heads, int(dim * mlp_ratio)) for _ in range(depth)])
         self.norm = nn.LayerNorm(dim, eps=1e-6)
         # (grid_h, grid_w, dtype, device) -> 插值后的位置表；权重加载后位置表不再变化。
-        # 只保留最近 2 条：缓存持有设备张量，条数过多会在模型 offload 后白占显存。
-        self._pos_cache = {}
+        # 只保留最近使用的 2 条（LRU）：缓存持有设备张量，条数过多会在模型 offload 后白占显存。
+        self._pos_cache = OrderedDict()
 
     def load_state_dict(self, *args, **kwargs):
         self._pos_cache.clear()
@@ -118,6 +119,7 @@ class QGDinoViT(nn.Module):
         key = (grid_h, grid_w, pe.dtype, pe.device)
         cached = self._pos_cache.get(key)
         if cached is not None:
+            self._pos_cache.move_to_end(key)
             return cached
         base = self.base_side
         cls_pe = pe[:, :1]
@@ -130,8 +132,8 @@ class QGDinoViT(nn.Module):
             resized = F.interpolate(patch_pe, size=(grid_h, grid_w), mode="bicubic")
         flat = resized.permute(0, 2, 3, 1).reshape(1, count, self.dim)
         out = torch.cat((cls_pe, flat), dim=1).to(pe.dtype)
-        if len(self._pos_cache) >= 2:
-            self._pos_cache.clear()
+        while len(self._pos_cache) >= 2:
+            self._pos_cache.popitem(last=False)
         self._pos_cache[key] = out
         return out
 
@@ -139,16 +141,30 @@ class QGDinoViT(nn.Module):
         b, _, h, w = x.shape
         if h % self.patch or w % self.patch:
             raise ValueError("DINOv2 输入边长需为 %d 的倍数，收到 %dx%d" % (self.patch, w, h))
+        end = int(layer) + 1
+        if end > len(self.blocks):
+            raise ValueError("DINOv2 只构建了 %d 层，无法取第 %d 层" % (len(self.blocks), layer))
         tokens = self.patch_embed(x)
         tokens = torch.cat((self.cls_token.expand(b, -1, -1), tokens), dim=1)
         tokens = tokens + self._position(h // self.patch, w // self.patch)
-        for block in self.blocks[:layer + 1]:
+        for block in self.blocks[:end]:
             tokens = block(tokens)
         return tokens[:, 1:]
 
 
-def build_dinov2_large() -> QGDinoViT:
-    return QGDinoViT(**DINOV2_LARGE)
+def build_dinov2_large(layers: int | None = None) -> QGDinoViT:
+    """构建 ViT-L/14。
+
+    ``layers``：只构建并运行前 ``layers`` 个 block 的版本（VOSR 2.0 只用第 17 层
+    → 传 18，可跳过权重文件里 blocks.18–23 的读取与显存占用）；None 表示完整 24 层。
+    """
+    cfg = dict(DINOV2_LARGE)
+    if layers is not None:
+        layers = int(layers)
+        if layers < 1 or layers > int(cfg["depth"]):
+            raise ValueError("DINOv2 layers 必须在 1–%d 之间，收到 %r" % (cfg["depth"], layers))
+        cfg["depth"] = layers
+    return QGDinoViT(**cfg)
 
 
 __all__ = ["QGDinoViT", "build_dinov2_large", "DINOV2_LARGE"]

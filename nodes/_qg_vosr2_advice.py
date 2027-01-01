@@ -50,7 +50,16 @@ def warn_vram_advice(th: int, tw: int, tile_size: int, vae_tile_size: int,
         free, total = torch.cuda.mem_get_info()
     except Exception:
         return []
-    tips = vram_advice(free, total, th, tw, tile_size, vae_tile_size, tile_batch, compute_dtype)
+    tips = list(vram_advice(free, total, th, tw, tile_size, vae_tile_size, tile_batch, compute_dtype))
+    # 计算能力 < 8.0 的卡没有原生 bf16 张量核：bf16 可能反而更慢（显存溢出时更明显）
+    if compute_dtype is not None and str(compute_dtype).endswith("bfloat16"):
+        try:
+            major, minor = torch.cuda.get_device_capability()
+            if (major, minor) < (8, 0):
+                tips.append("当前显卡（sm%d%d）无原生 bf16 加速，建议在加载器改选 fp16；"
+                            "bf16 在显存紧张时可能明显更慢" % (major, minor))
+        except Exception:
+            pass
     for tip in tips:
         logging.warning("[QG-VOSR2] 显存建议：%s", tip)
     return tips

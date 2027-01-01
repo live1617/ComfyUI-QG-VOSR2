@@ -11,7 +11,7 @@
 > 一个独立的 ComfyUI 自定义节点包（QG 系列，与 ComfyUI-QG-tools / ComfyUI-QG-VideoTools 分开打包、分别发版）：
 > 用 **VOSR 2.0**（一步 1.4B 参数的生成式超分模型：LightningDiT + Qwen-Image 2D VAE + DINOv2-L 条件）把一张图或一批图精确放大。
 
-- **当前版本**：v0.2.2（V3 API，入口 `comfy_entrypoint`）
+- **当前版本**：v0.2.3（V3 API，入口 `comfy_entrypoint`）
 - **节点**：2 个（VOSR2 模型加载 / VOSR2 超分放大）
 - **分类**：`QG-VOSR2`
 - **依赖**：无额外 pip 包（只用 ComfyUI 自带的 torch / safetensors / folder_paths / comfy_api）
@@ -51,8 +51,11 @@
 | `tile_batch` | `1` | 1–8 | 瓦片批处理数（同时作用于 DiT 与 DINOv2 瓦片）：`1` 逐片推理（与旧版逐位一致）；`>1` 把相邻瓦片拼批送入，更快但更耗显存，结果与逐片有极小数值差异；显存不足时自动回退逐片 |
 | `strength` | `1.0` | 0–1 | 强度：`1` 完整 VOSR2；`0` 纯双三次基准（不跑模型）；中间值按 `base + strength × (sr − base)` 与双三次基准残差混合 |
 | `attention` | `sdpa` | `sdpa` / `auto` | 注意力后端：`sdpa`（默认）始终用 PyTorch SDPA，数值与参考实现最接近；`auto` 仅在 ComfyUI 以 `--use-sage-attention` 启动、显卡为 Ampere 及以上且为 fp16/bf16 时启用 SageAttention，调用失败或输出含 NaN/Inf 时自动回退 SDPA |
-| `vae_encode_amp` | `fp32` | `fp32` / `bf16` | VAE 编码精度：`fp32`（默认，与参考实现一致）；`bf16` 用 autocast 编码（权重仍 fp32），Ampere 及以上显卡更快更省显存，老卡收益不明显且显存峰值可能升高；输出非有限时自动回退 fp32（fp16 实测在 512px+ 产出 NaN，不提供） |
+| `vae_encode_amp` | `fp32` | `fp32` / `bf16` | VAE 编码精度：`fp32`（默认，与参考实现一致）；`bf16` 用 autocast 编码（权重仍 fp32），在原生支持 bf16 的显卡（Ampere 及以上）上通常更快，但额外转换缓冲可能让显存峰值略升；输出非有限时自动回退 fp32（fp16 实测在 512px+ 产出 NaN，不提供） |
 | `torch_compile` | `off` | `off` / `dit` / `vision` / `all` | 实验性 `torch.compile` 开关（默认关闭）；首次编译分钟级、每个新瓦片形状会重编译，编译或运行失败自动回退 |
+| `vae_decode_amp` | `fp32` | `fp32` / `bf16` | VAE 解码精度：`fp32`（默认，与参考实现一致）；`bf16` 用 autocast 解码（权重仍 fp32），Ampere 及以上显卡通常更快，显存峰值可能略升；输出非有限时自动回退 fp32（先回退解码，保留编码的 bf16 加速） |
+
+> 新输入追加在已有输入末尾，旧工作流里已保存的参数值不会错位。
 
 **分块何时需要**
 
@@ -64,11 +67,13 @@
 ### 性能与细节
 
 - `tile_batch` 同时作用于 DiT 瓦片与 DINOv2 瓦片（同一张图相邻瓦片一起送入）；显存不足时自动回退逐片。显存紧张时保持 `1`。
-- 位置编码（DiT 的 RoPE 表、DINOv2 的 pos_embed 插值）在运行期间缓存（最多 2 条），不会每个瓦片重复计算。
+- 位置编码（DiT 的 RoPE 表、DINOv2 的 pos_embed 插值）在运行期间缓存（最近使用的 2 条，LRU），不会每个瓦片重复计算；分块高斯权重表与 VAE latent 统计量也做缓存复用。
+- DINOv2 视觉编码器只构建/加载前 18 层（VOSR 2.0 只取第 17 层输出），权重文件里 `blocks.18–23` 不再读入：bf16 下省约 145MB 显存与约 25% 的权重加载时间，输出不变。
 - `attention=auto` 启用 SageAttention 后属低精度注意力，输出与 `sdpa` 有极小数值差异（不是逐位一致）；需要严格对齐参考实现或不想额外依赖时保持默认 `sdpa`。`auto` 仅在显式开启 `--use-sage-attention` 时才会尝试；失败或最终输出含 NaN/Inf 会自动禁用并回退 SDPA 重跑。
 - `strength=0` 不会加载模型；`strength` 在 `align_color` 校色之后做混合。
 - 模型加载器按模型包 + dtype 缓存最近 2 个运行时；输入含 NaN/Inf 会直接报错而不是静默产出坏图。
-- `vae_encode_amp=bf16` 仅影响 VAE 编码（解码、DiT、DINOv2 仍按各自精度运行）：GTX 1650 实测 latent 相对 RMSE 约 0.22%，端到端输出平均绝对差约 2.2e-4～7.3e-4（无 NaN）；但 sm75 老卡无原生 bf16 加速，提速不明显（13.4s→11.6s / 41.7s→42.1s），Ampere 及以上显卡收益更明显。追求与参考实现严格一致时保持默认 `fp32`。
+- `vae_encode_amp=bf16` 仅影响 VAE 编码（DiT、DINOv2 仍按各自精度运行）：GTX 1650 实测 latent 相对 RMSE 约 0.23%，端到端输出平均绝对差约 2.2e-4～7.3e-4（无 NaN）；但 sm75 老卡无原生 bf16 加速，提速不明显（13.4s→11.6s / 41.7s→42.1s），Ampere 及以上显卡收益更明显。实测显存峰值 bf16 反而略高（512 整图编码 0.55→0.88GB，4GB 卡上需注意）。追求与参考实现严格一致时保持默认 `fp32`。
+- `vae_decode_amp=bf16` 与编码同理只影响 VAE 解码；编码与解码可分别开启，输出非有限时先回退解码（保留编码加速），仍异常再回退编码。GTX 1650 实测（真实 VAE）：512 输出整图解码 1.06s→0.92s（1.15×）、1024 输出（512 瓦片 3×3）9.70s→8.45s（1.15×）；像素平均绝对差约 1.5e-3、最大约 4e-2（[-1,1] 范围）；整图端到端（64→128、wavelet 校色）输出相对默认平均绝对差 4.3e-4、最大 3.4e-3，无 NaN。峰值显存同样略升（0.65→1.40GB），显存非常紧时保持 `fp32`。
 - `torch_compile` 是实验开关：本机（Windows + GTX 1650，sm75）小模型首次编译约 153s，真实 1.4B DiT 会更久，且每个新瓦片尺寸触发重编译；仅在愿意等待编译、且显存/算力充裕时尝试。编译或首次前向失败会自动回退原模块，不改变默认路径。
 - **显存自适应提示**：运行时会读取 `torch.cuda.mem_get_info()`，在小显存卡或参数与显存明显不匹配时输出建议日志（如 `tile_batch=1`、`vae_tile_size=512`、手动选择 fp16/bf16），**不会自动改写你设置的任何参数**；设置环境变量 `QG_VOSR2_NO_VRAM_ADVICE=1` 可静默。
 
@@ -152,7 +157,7 @@ save_file({k: v.contiguous() for k, v in state.items()}, "dinov2_vitl14.safetens
 3. 小图（输出 ≤512px）可以把两个分块设 0；大图不要把 `tile_size` 设 0。
 4. 显存紧张时先降 `tile_size`（如 384 / 256，仍为 64 的倍数）或 `vae_tile_size`（如 384 / 256）。
 
-**显存参考（起点，不是保证）**：≤512px 输出可不开分块；≥1024px 输出保持默认分块即可；约 4096px 输出可用 `tile_size=512 + vae_tile_size=1024`。
+**显存参考（起点，不是保证）**：≤512px 输出可不开分块；≥1024px 输出保持默认分块即可；约 4096px 输出可用 `tile_size=512 + vae_tile_size=1024`。1.4B DiT 的 fp16/bf16 权重约 2.8GB，加上 DINOv2（裁剪后约 0.44GB）与 VAE，建议 **8GB 及以上显存**；4GB/6GB 卡上三个组件无法同时常驻，会在各阶段反复换入换出、显存溢出时性能骤降（GTX 1650 4GB 实测单张 128→512 约 2 分钟，其中 DiT 占九成以上）。
 
 ---
 
@@ -165,9 +170,9 @@ save_file({k: v.contiguous() for k, v in state.items()}, "dinov2_vitl14.safetens
 - 节点 ID / 类型为 `QG_VOSR2Loader`、`QG_VOSR2Upscale`、`QG_VOSR2_MODEL`，分类 `QG-VOSR2`，带中文语言包。
 - 整图与分块路径都有进度条，分块循环里响应取消中断。
 - 加载器对同一模型包 + 精度做缓存（LRU 2 槽，权重文件不变则复用）；DiT 权重同时接受 `ema_model.safetensors` 与 `model.safetensors`。
-- 额外选项：`strength` 与双三次基准的残差混合、`tile_batch` 瓦片批处理（DiT + DINOv2，显存不足自动回退）、`attention=auto` 在显式开启 `--use-sage-attention` 时尝试 SageAttention（失败或输出异常自动回退 SDPA）、`vae_encode_amp=bf16` VAE 编码加速、实验性 `torch_compile`、运行时只读显存自适应建议、位置编码表缓存。
+- 额外选项：`strength` 与双三次基准的残差混合、`tile_batch` 瓦片批处理（DiT + DINOv2，显存不足自动回退）、`attention=auto` 在显式开启 `--use-sage-attention` 时尝试 SageAttention（失败或输出异常自动回退 SDPA）、`vae_encode_amp=bf16` / `vae_decode_amp=bf16` VAE 编解码加速、实验性 `torch_compile`、运行时只读显存自适应建议、位置编码表缓存。
 
-推理数值与参考实现（同权重、同输入、同种子、同参数）实测一致：整图/分块输出最大绝对误差约 1e-6 量级（fp16 下）；小配置随机权重对照为零误差级。该对照条件是 `tile_batch=1`、`attention=sdpa`、`vae_encode_amp=fp32`、`torch_compile=off`（均为默认值）；`attention=auto` 在开启 `--use-sage-attention` 且显卡支持时启用 SageAttention 会引入低精度注意力误差，`tile_batch>1` 也会有约 1e-4 平均量级的批内数值差异，`vae_encode_amp=bf16` 会引入约 0.22% 量级的 VAE latent 相对误差。
+推理数值与参考实现（同权重、同输入、同种子、同参数）实测一致：整图/分块输出最大绝对误差约 1e-6 量级（fp16 下）；小配置随机权重对照为零误差级。该对照条件是 `tile_batch=1`、`attention=sdpa`、`vae_encode_amp=fp32`、`vae_decode_amp=fp32`、`torch_compile=off`（均为默认值）；`attention=auto` 在开启 `--use-sage-attention` 且显卡支持时启用 SageAttention 会引入低精度注意力误差，`tile_batch>1` 也会有约 1e-4 平均量级的批内数值差异，`vae_encode_amp=bf16` 会引入约 0.22% 量级的 VAE latent 相对误差。
 
 ---
 

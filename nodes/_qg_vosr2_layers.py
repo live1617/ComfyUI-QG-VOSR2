@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -84,8 +86,8 @@ class VisionRoPE(nn.Module):
         self.register_buffer("freqs_cos", cos)
         self.register_buffer("freqs_sin", sin)
         # (side, device, dtype) -> (cos, sin)：同一网格/设备/精度只生成（或转换）一次。
-        # 只保留最近 2 条，避免长期持有过多设备张量。
-        self._table_cache = {}
+        # 只保留最近使用的 2 条（LRU），避免长期持有过多设备张量。
+        self._table_cache = OrderedDict()
 
     def load_state_dict(self, *args, **kwargs):
         self._table_cache.clear()
@@ -99,14 +101,15 @@ class VisionRoPE(nn.Module):
         key = (int(side), torch.device(device) if device is not None else None, dtype)
         hit = self._table_cache.get(key)
         if hit is not None:
+            self._table_cache.move_to_end(key)
             return hit
         if side == self.ref_side:
             cos = self.freqs_cos.to(device=device, dtype=dtype)
             sin = self.freqs_sin.to(device=device, dtype=dtype)
         else:
             cos, sin = rope_table(side, self.half_dim, self.ref_side, device=device, dtype=dtype)
-        if len(self._table_cache) >= 2:
-            self._table_cache.clear()
+        while len(self._table_cache) >= 2:
+            self._table_cache.popitem(last=False)
         self._table_cache[key] = (cos, sin)
         return cos, sin
 

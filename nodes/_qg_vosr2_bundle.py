@@ -237,16 +237,38 @@ def _clean_key(key: str):
     return key
 
 
-def _stream_state(path: str, dtype: torch.dtype) -> dict:
-    """逐个张量从 safetensors 读出并转 dtype，避免整份 fp32 再复制一遍。"""
+def _stream_state(path: str, dtype: torch.dtype, keep=None) -> dict:
+    """逐个张量从 safetensors 读出并转 dtype，避免整份 fp32 再复制一遍。
+
+    ``keep(key)`` 为可选的键过滤谓词：返回 False 的键不读入（例如 DINOv2 用不到的后半层）。
+    """
     state = {}
     with safe_open(str(path), framework="pt", device="cpu") as fh:
         for raw_key in fh.keys():
             key = _clean_key(raw_key)
             if key is None:
                 continue
+            if keep is not None and not keep(key):
+                continue
             state[key] = fh.get_tensor(raw_key).to(dtype)
     return state
+
+
+def _vision_key_needed(key: str, layers: int | None = None) -> bool:
+    """DINOv2 只运行前 ``layers`` 个 block：blocks.<layers 及之后> 的权重不读入。
+
+    VOSR 2.0 固定取第 17 层（layers=18），权重文件里 blocks.18–23（约 24.8% 参数）从不执行；
+    其余键照常保留，strict 加载仍会校验前 layers 层与其它参数齐全且无多余未知键。
+    """
+    if layers is None:
+        return True
+    if key.startswith("blocks."):
+        try:
+            idx = int(key.split(".", 2)[1])
+        except (IndexError, ValueError):
+            return True
+        return idx < int(layers)
+    return True
 
 
 def _load_module(module: torch.nn.Module, state: dict, what: str, source: str) -> None:
@@ -270,10 +292,12 @@ def load_dit(path: str, compute_dtype: torch.dtype, args: dict) -> Vosr2DiT:
     return model
 
 
-def load_vision(path: str, compute_dtype: torch.dtype):
+def load_vision(path: str, compute_dtype: torch.dtype, layers: int | None = None):
+    """加载 DINOv2-L；``layers`` 只构建/读取前若干层（VOSR 2.0 传 18）。"""
     with torch.device("meta"):
-        model = build_dinov2_large()
-    state = _stream_state(path, compute_dtype)
+        model = build_dinov2_large(layers=layers)
+    keep = None if layers is None else (lambda key: _vision_key_needed(key, layers))
+    state = _stream_state(path, compute_dtype, keep=keep)
     with torch.inference_mode(False):
         _load_module(model, state, "DINOv2-L", path)
     del state
@@ -319,6 +343,8 @@ class Vosr2Runtime:
         self._compiled = {}
         self._compile_failed = set()
         self._patchers = {}
+        # (device, dtype) -> (mean, std)：DINOv2 归一化常量，随设备加载只建一次
+        self._vision_stats = {}
         for role, module in (("dit", dit), ("vae", vae), ("vision", vision)):
             self._patchers[role] = patcher_mod.ModelPatcher(
                 module, load_device=self.load_device, offload_device=self.offload_device)
@@ -372,20 +398,25 @@ class Vosr2Runtime:
         return z, mean, inv_std
 
     def vae_decode(self, z_norm: torch.Tensor, mean, inv_std,
-                   tile_size: int, tile_overlap: int) -> torch.Tensor:
+                   tile_size: int, tile_overlap: int, amp_dtype=None) -> torch.Tensor:
         model, device = self._activate("vae")
         return pipe.decode_latent(
             model, z_norm.to(device=device), mean.to(device), inv_std.to(device),
-            tile_size, tile_overlap)
+            tile_size, tile_overlap, amp_dtype=amp_dtype)
 
     def vision_condition(self, pixels01: torch.Tensor) -> list:
         """pixels01: (B, 3, H, W) [0, 1] → [DINOv2-L 第 17 层 patch token]。"""
         model, device = self._activate("vision")
         x = pixels01.to(device=device, dtype=torch.float32)
         x = F.interpolate(x, size=(self.vision_size, self.vision_size), mode="bicubic").clamp(0.0, 1.0)
-        mean = torch.tensor((0.485, 0.456, 0.406), device=device, dtype=x.dtype).view(1, 3, 1, 1)
-        std = torch.tensor((0.229, 0.224, 0.225), device=device, dtype=x.dtype).view(1, 3, 1, 1)
-        x = (x - mean) / std
+        stats = self._vision_stats.get((device, x.dtype))
+        if stats is None:
+            mean = torch.tensor((0.485, 0.456, 0.406), device=device, dtype=x.dtype).view(1, 3, 1, 1)
+            std = torch.tensor((0.229, 0.224, 0.225), device=device, dtype=x.dtype).view(1, 3, 1, 1)
+            stats = (mean, std)
+            self._vision_stats[(device, x.dtype)] = stats
+        stats_mean, stats_std = stats
+        x = (x - stats_mean) / stats_std
         feats = self._forward("vision", x.to(model.pos_embed.dtype), layer=self.vision_layer)
         return [feats]
 
@@ -431,6 +462,7 @@ class Vosr2Runtime:
                     clear()
                 except Exception:
                     pass
+        self._vision_stats.clear()
 
 
 # --------------------------------------------------------------------------
@@ -479,11 +511,13 @@ def load_runtime(model_name: str, dtype_choice: str = "default") -> Vosr2Runtime
 
     logging.info("[QG-VOSR2] 加载模型包 %s（DiT/视觉编码器 dtype=%s，VAE fp32）...",
                  bundle_dir, compute_dtype)
+    # DINOv2 只取第 layer 层 → 只加载/构建前 layer+1 个 block（24 层里的前 18 层）
+    vision_layers = int(args["layer_dinov2b_list"][0]) + 1
     # 节点 execute() 运行在 ComfyUI 的 inference_mode 里；构建模块/加载权重需关掉它，
     # 否则参数会变成 inference 张量，后续交给 ModelPatcher 做 dtype 转换/调度会出错。
     with torch.inference_mode(False):
         dit = load_dit(files["dit"], compute_dtype, args)
-        vision = load_vision(files["vision"], compute_dtype)
+        vision = load_vision(files["vision"], compute_dtype, layers=vision_layers)
         vae = load_vae2d(files["vae_dir"])
     runtime = Vosr2Runtime(args, dit, vae, vision, compute_dtype)
     _RUNTIME_CACHE[key] = runtime
